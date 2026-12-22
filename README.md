@@ -9,6 +9,7 @@ A self-hosted policy-enforcement gate for AI agent tool calls.
 [![CI](https://github.com/rohansx/cloakpipe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rohansx/cloakpipe/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/rohansx/cloakpipe)](LICENSE)
 [![Docs](https://img.shields.io/badge/docs-cloakpipe.co-0f6)](https://cloakpipe.co/docs)
+[![Part of Claude for Startups](https://img.shields.io/badge/part%20of-Claude%20for%20Startups-d97757?logo=claude&logoColor=white)](https://claude.com/programs/startups)
 
 [Quickstart](#60-second-quickstart) · [Declare](#declare) · [Enforce](#enforce) · [Alert](#alert) · [Prove](#prove) · [Claude Code, Cursor, Codex](#use-it-with-claude-code-cursor-and-codex) · [Roadmap](#roadmap)
 
