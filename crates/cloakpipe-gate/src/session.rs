@@ -234,26 +234,24 @@ fn exhausted(reason: Option<&str>) -> Denial {
 }
 
 /// The first limit of `chain` that leaves no room for `call`, and whose it
-/// is. The manifest's limits hold for the sessions of its release; a
-/// session's own can only lower them.
+/// is. A chain is of one release, so the manifest's limits hold for all of
+/// it; a session's own can only lower them.
 fn limit_reached<'a>(conn: &Connection, chain: &'a [SessionRow], call: &Call<'_>) -> Result<Option<(&'a SessionRow, Denial)>, SessionError> {
     let reached = |sql: &str, args: &[&dyn rusqlite::ToSql], max: Option<u64>| -> Result<bool, SessionError> {
         let Some(max) = max else { return Ok(false) };
         let used: u64 = conn.prepare_cached(sql)?.query_row(args, |r| r.get(0))?;
         Ok(used >= max)
     };
-    let default = Limits::default();
     for s in chain {
         if s.state == SessionState::Exhausted {
             return Ok(Some((s, exhausted(s.reason.as_deref()))));
         }
-        let limits = if s.release == call.release { call.limits } else { &default };
-        let max_steps = [s.max_steps, limits.max_steps].into_iter().flatten().min();
+        let max_steps = [s.max_steps, call.limits.max_steps].into_iter().flatten().min();
         if reached("SELECT count(*) FROM session_calls WHERE session = ?1", &[&s.id], max_steps)?
             || reached(
                 "SELECT count(*) FROM session_calls WHERE session = ?1 AND tool = ?2",
                 &[&s.id, &call.tool],
-                limits.max_calls.get(call.tool).copied(),
+                call.limits.max_calls.get(call.tool).copied(),
             )?
         {
             return Ok(Some((s, Denial::BudgetExceeded)));
@@ -331,6 +329,8 @@ impl SessionStore {
             conn.pragma_update(None, "journal_mode", "WAL")?;
             Ok(conn)
         })?;
+        // What is deleted or overwritten is a task context: zero it.
+        conn.pragma_update(None, "secure_delete", true)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
@@ -438,6 +438,10 @@ impl SessionStore {
         let mut expires_at = now + new.ttl_secs as i64;
         if let Some(parent) = &new.parent {
             let chain = live_chain(&tx, parent, now)?.ok_or_else(|| SessionError::Invalid("parent is not a live session".into()))?;
+            // Its gate must know the parent's manifest to hold its limits.
+            if chain[0].release != new.release {
+                return Err(SessionError::Invalid("parent is a session of another release".into()));
+            }
             expires_at = expires_at.min(chain[0].expires_at);
         }
         let token = format!("cps_{}", random_hex(32));
@@ -460,7 +464,21 @@ impl SessionStore {
         )?;
         evidence(&s).map_err(SessionError::Store)?;
         tx.commit()?;
+        if !expired.is_empty() {
+            self.forget_wal();
+        }
         Ok((s, token))
+    }
+
+    /// Take a wiped context out of the WAL, too: its frames hold the pages
+    /// as they were.
+    fn forget_wal(&self) {
+        // Busy after the timeout: another gate is still reading.
+        match self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, bool>(0)) {
+            Ok(false) => {}
+            Ok(true) => tracing::warn!("state database busy: a wiped task context stays in its -wal file until the next session change"),
+            Err(e) => tracing::warn!(error = %e, "state database not checkpointed: a wiped task context may stay in its -wal file"),
+        }
     }
 
     /// The live session of `release` that `token` is for.
@@ -518,6 +536,7 @@ impl SessionStore {
         tx.execute("UPDATE sessions SET task = ?2 WHERE id = ?1", params![id, s.task.to_string()])?;
         evidence(&s).map_err(SessionError::Store)?;
         tx.commit()?;
+        self.forget_wal();
         Ok(s)
     }
 
@@ -541,6 +560,9 @@ impl SessionStore {
             end(&tx, s, if s.id == id { "closed" } else { "parent_closed" })?;
         }
         tx.commit()?;
+        if !open.is_empty() {
+            self.forget_wal();
+        }
         Ok(open)
     }
 }

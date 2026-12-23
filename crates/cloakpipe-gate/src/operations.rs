@@ -111,7 +111,7 @@ pub enum Begin {
     /// `None` when an operator reconciled it as done. `masked`: the result
     /// holds pseudonym tokens (stored under the PII transform).
     Replay { result: Option<String>, masked: bool },
-    /// The operation id names a different call.
+    /// The operation id names a different call, or another task's.
     Conflict,
     /// The operation is `in_flight` or `unknown`: an operator must
     /// reconcile it before the call may run again.
@@ -125,6 +125,27 @@ pub struct Origin {
     pub task_id: Option<String>,
     /// The session id; `None` for the implicit session.
     pub session: Option<String>,
+}
+
+impl Origin {
+    /// Whether a call of this origin's may be given the stored result of an
+    /// operation `started` by another call: only within one task, as the
+    /// result is the task's. What an earlier version started names no task,
+    /// and is the implicit session's, the only kind it had.
+    fn may_replay(&self, started: Option<&Origin>) -> bool {
+        match started {
+            Some(o) => o.task_id == self.task_id,
+            None => self.session.is_none(),
+        }
+    }
+}
+
+fn origin_of(conn: &Connection, operation_id: &str) -> Result<Option<Origin>, OperationsError> {
+    Ok(conn
+        .query_row("SELECT task_id, session FROM operation_origin WHERE operation_id = ?1", params![operation_id], |r| {
+            Ok(Origin { task_id: r.get(0)?, session: r.get(1)? })
+        })
+        .optional()?)
 }
 
 /// A storage failure (unreadable database, unrecognised state).
@@ -383,6 +404,7 @@ impl OperationStore {
             }
             Some(r) if r.call_digest != *call_digest || r.tool != tool => Begin::Conflict,
             Some(r) => match r.state {
+                OperationState::Done if !origin.may_replay(origin_of(&tx, operation_id)?.as_ref()) => Begin::Conflict,
                 OperationState::Done => Begin::Replay { masked: r.result_masked, result: r.result },
                 s @ (OperationState::InFlight | OperationState::Unknown) => Begin::ReconcileBeforeRetry(s),
                 OperationState::Failed | OperationState::NotApplied => {
@@ -407,13 +429,7 @@ impl OperationStore {
     /// Whose call last started the operation (nobody's, for one an earlier
     /// version started).
     pub fn origin(&self, operation_id: &str) -> Result<Origin, OperationsError> {
-        let found = self
-            .conn
-            .query_row("SELECT task_id, session FROM operation_origin WHERE operation_id = ?1", params![operation_id], |r| {
-                Ok(Origin { task_id: r.get(0)?, session: r.get(1)? })
-            })
-            .optional()?;
-        Ok(found.unwrap_or_default())
+        Ok(origin_of(&self.conn, operation_id)?.unwrap_or_default())
     }
 
     /// Settle an `in_flight` operation as `done` (with its result, raw as

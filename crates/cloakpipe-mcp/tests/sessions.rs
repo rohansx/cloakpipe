@@ -338,3 +338,98 @@ fn shadow_mode_records_a_limit_and_forwards() {
     let found: Vec<(&str, bool)> = entries.iter().map(|e| (e.reason.as_str(), e.forwarded)).collect();
     assert_eq!(found, [("ok", true), ("budget_exceeded", true), ("budget_exceeded", true)]);
 }
+
+// ── side effects across tasks ───────────────────────────────────────────
+
+const KEYED: &str = r#"
+release: orders
+version: "1"
+tools:
+  charge:
+    args: { order: { type: string, required: true } }
+    side_effect: true
+    idempotency_key: "{order}"
+  fire: { side_effect: true }
+  ping: {}
+"#;
+
+/// An interceptor on `dir`'s stores; explicit sessions unless `implicit`.
+fn keyed(dir: &Path, limits: &str, implicit: Option<&str>) -> Interceptor {
+    let m = Manifest::parse_str(&format!("{KEYED}{limits}"), Path::new(".")).unwrap();
+    let g = ToolGate::from_manifest(GateMode::Enforce, &m).with_operations(OperationStore::open(dir.join("ops.db")).unwrap()).unwrap();
+    let g = match implicit {
+        Some(id) => g.with_task_context(Some(task(id))).unwrap(),
+        None => g.with_sessions(SessionStore::open(dir.join("state.db")).unwrap(), None).unwrap(),
+    };
+    Interceptor::new(ProxyContext { pii: None, ledger_db: None, release: None, gate: Some(g), decisions: None, events: vec![], capture: None }).unwrap()
+}
+
+fn opened(dir: &Path, id: &str) -> String {
+    let new = NewSession { release: "orders".into(), principal: None, parent: None, task: task(id), max_steps: None, ttl_secs: 600 };
+    SessionStore::open(dir.join("state.db")).unwrap().create(new, chrono::Utc::now().timestamp(), |_| Ok(())).unwrap().0.id
+}
+
+/// A call of `session`'s, answered at once if forwarded: what came of it,
+/// and all the agent was sent.
+fn call_in(i: &Interceptor, session: Option<&str>, id: u64, tool: &str, args: Option<Value>) -> (String, String) {
+    let mut params = json!({"name": tool});
+    if let Some(args) = args {
+        params["arguments"] = args;
+    }
+    let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
+    match &i.on_agent_line_in(session, &msg.to_string())[..] {
+        [Action::ToUpstream { .. }] => {
+            let result = json!({"content": [{"type": "text", "text": format!("result of call {id}")}]});
+            i.on_upstream_line("default", &json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string());
+            ("forwarded".into(), String::new())
+        }
+        [Action::ToAgent(reply)] => {
+            let v: Value = serde_json::from_str(reply).unwrap();
+            (v["error"]["data"]["reason"].as_str().unwrap_or("replayed").into(), reply.clone())
+        }
+        other => panic!("{} actions", other.len()),
+    }
+}
+
+#[test]
+fn a_task_is_never_given_another_tasks_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let i = keyed(dir.path(), "", None);
+    let (a, again, b) = (opened(dir.path(), "t-a"), opened(dir.path(), "t-a"), opened(dir.path(), "t-b"));
+    let order = || Some(json!({"order": "1"}));
+    assert_eq!(call_in(&i, Some(&a), 1, "charge", order()).0, "forwarded");
+    let (outcome, reply) = call_in(&i, Some(&b), 2, "charge", order());
+    assert_eq!(outcome, "operation_conflict");
+    assert!(!reply.contains("result of call"), "{reply}");
+    // It is still done once, and still the first task's to ask about.
+    assert_eq!(call_in(&i, Some(&a), 3, "charge", order()).0, "replayed");
+    assert_eq!(call_in(&i, Some(&again), 4, "charge", order()).0, "replayed", "the same task in another session");
+}
+
+#[test]
+fn an_operation_of_no_known_task_is_replayed_to_an_implicit_session_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let order = || Some(json!({"order": "1"}));
+    assert_eq!(call_in(&keyed(dir.path(), "", Some("t-a")), None, 1, "charge", order()).0, "forwarded");
+    // As an earlier version left it.
+    let db = rusqlite::Connection::open(dir.path().join("ops.db")).unwrap();
+    db.execute_batch("DELETE FROM operation_origin").unwrap();
+    drop(db);
+    let session = opened(dir.path(), "t-a");
+    assert_eq!(call_in(&keyed(dir.path(), "", None), Some(&session), 2, "charge", order()).0, "operation_conflict");
+    assert_eq!(call_in(&keyed(dir.path(), "", Some("t-a")), None, 3, "charge", order()).0, "replayed");
+}
+
+#[test]
+fn no_arguments_are_the_same_call_however_they_are_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let i = keyed(dir.path(), "loop: { max_repeats: 2 }\n", None);
+    // (An explicit null is argument_invalid.)
+    let forms = [None, Some(json!({})), None];
+    let s = opened(dir.path(), "t-1");
+    let pings: Vec<String> = forms.iter().zip(1..).map(|(args, n)| call_in(&i, Some(&s), n, "ping", args.clone()).0).collect();
+    assert_eq!(pings, ["forwarded", "forwarded", "loop_detected"]);
+    let s = opened(dir.path(), "t-2");
+    let fired: Vec<String> = forms.iter().zip(11..).map(|(args, n)| call_in(&i, Some(&s), n, "fire", args.clone()).0).collect();
+    assert_eq!(fired, ["forwarded", "replayed", "replayed"], "one side effect");
+}

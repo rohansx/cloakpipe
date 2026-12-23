@@ -304,3 +304,39 @@ fn a_session_closed_since_it_was_read_is_not_charged() {
         assert_eq!((charged.id, charged.refusal), (None, Some((Denial::SessionInvalid, true))));
     }
 }
+
+#[test]
+fn a_child_is_of_its_parents_release() {
+    // Its calls are decided by a gate that does not know the parent's
+    // manifest, so the parent's limits would not hold for them.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let (parent, _) = create(&mut s, new("t-1"));
+    let child = NewSession { release: "refunds".into(), parent: Some(parent.id), ..new("t-2") };
+    assert!(matches!(s.create(child, NOW, |_| Ok(())), Err(SessionError::Invalid(_))));
+}
+
+#[test]
+fn a_context_no_longer_in_force_is_gone_from_the_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    // A gate's connection stays open: the WAL is not removed by closing.
+    let _gate = limited(dir.path(), GateMode::Enforce, "");
+    let on_disk = |needle: &str| {
+        std::fs::read_dir(dir.path()).unwrap().any(|f| {
+            let bytes = std::fs::read(f.unwrap().path()).unwrap();
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        })
+    };
+    let big = |marker: &str| json!({"taskId": "t-1", "notes": marker.repeat(2000)});
+    let session = |marker: &str| NewSession { task: big(marker), ..new("t-1") };
+    let (changed, _) = create(&mut s, session("first-context"));
+    assert!(on_disk("first-context"));
+    s.set_task(&changed.id, big("second-context"), NOW, |_| Ok(())).unwrap();
+    assert!(!on_disk("first-context"), "replaced");
+    s.close(&changed.id).unwrap();
+    assert!(!on_disk("second-context"), "closed");
+    create(&mut s, session("third-context"));
+    s.create(new("t-2"), NOW + 601, |_| Ok(())).unwrap();
+    assert!(!on_disk("third-context"), "expired and swept");
+}

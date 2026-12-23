@@ -597,7 +597,7 @@ impl ToolGate {
             return Ok(None);
         }
         let release: ReleaseHash = self.release.parse().map_err(|_| Denial::FailClosed)?;
-        let fp = fingerprint(&release, tool, arguments.unwrap_or(&Value::Null));
+        let fp = same_call(&release, tool, arguments);
         let call = Call { release: &self.release_name, tool, fingerprint: &fp.0, limits: &self.limits, now: unix(now)? };
         match (&session.id, &self.sessions) {
             (Some(id), Some(sessions)) => {
@@ -1078,7 +1078,7 @@ impl ToolGate {
             return Ok(OperationKey { operation_id: a.operation_id.clone(), fingerprint: a.fingerprint });
         }
         let release: ReleaseHash = self.release.parse().map_err(|_| Denial::OperationsUnavailable)?;
-        let fp = fingerprint(&release, tool, raw.unwrap_or(&Value::Null));
+        let fp = same_call(&release, tool, raw);
         if let Some(template) = &rule.idempotency_key {
             let rendered = template.render(raw, session.task.as_ref())?;
             let key = self.operation_id_key.as_ref().ok_or(Denial::OperationsUnavailable)?;
@@ -1152,6 +1152,16 @@ impl ToolGate {
                 Err(Denial::ApprovalInvalid)
             }
         }
+    }
+}
+
+/// The fingerprint by which a repeated call or a retry is recognised:
+/// absent or null arguments are `{}`, as they are to a tool. (An approval
+/// receipt is for the call's own fingerprint, which tells them apart.)
+fn same_call(release: &ReleaseHash, tool: &str, arguments: Option<&Value>) -> ToolCallFingerprint {
+    match arguments {
+        Some(a) if !a.is_null() => fingerprint(release, tool, a),
+        _ => fingerprint(release, tool, &Value::Object(Default::default())),
     }
 }
 
