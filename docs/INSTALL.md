@@ -96,6 +96,7 @@ proxy (`cloakpipe start`); see [Other commands](#other-commands).
 | Command | Purpose |
 |---|---|
 | `cloakpipe audit` | Report what local coding agents did, from their session files ([AUDIT.md](AUDIT.md)) |
+| `cloakpipe discover` | List the MCP servers local coding agents are configured with, and which run outside the gate ([DISCOVER.md](DISCOVER.md)) |
 | `cloakpipe hook` | Gate Claude Code's built-in tools ([example](../examples/claude-code-hook/README.md)) |
 | `cloakpipe approve` | Sign an approval receipt for one exact call |
 | `cloakpipe approvals keys` | Fetch an approval broker's approver public keys as `--approver-key` files |

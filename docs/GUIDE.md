@@ -50,6 +50,8 @@ so you do not have to write it by hand. Reference:
 Not sure which tools your agents call? `cloakpipe audit` reads the session
 files Claude Code and Codex keep on your disk, reports what the agents did,
 and exports the calls for `infer`: [docs/AUDIT.md](AUDIT.md).
+`cloakpipe discover` lists the MCP servers they are configured with and which
+run outside the gate: [docs/DISCOVER.md](DISCOVER.md).
 
 ## Enforce
 

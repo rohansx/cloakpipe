@@ -14,7 +14,7 @@
 //! replays history against a contract without new code paths.
 
 mod read;
-mod scan;
+pub(crate) mod scan;
 
 use crate::keys::{usage, Res};
 use crate::release::EXIT_OK;

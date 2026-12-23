@@ -131,6 +131,21 @@ fn http_url(flag: &str, url: &str) -> Res<()> {
     }
 }
 
+/// `base` with `suffix` (such as `/v1/inventory`) appended, unless it already
+/// ends with it: an http(s) URL without a query, fragment or credentials.
+pub fn endpoint(flag: &str, base: &str, suffix: &str) -> Res<reqwest::Url> {
+    let plain = |u: &reqwest::Url| {
+        matches!(u.scheme(), "http" | "https") && u.query().is_none() && u.fragment().is_none() && u.username().is_empty() && u.password().is_none()
+    };
+    let base = base.trim_end_matches('/');
+    let full = if base.ends_with(suffix) { base.to_string() } else { format!("{base}{suffix}") };
+    // The URL is not repeated: what was refused may be a credential in it.
+    reqwest::Url::parse(&full)
+        .ok()
+        .filter(plain)
+        .ok_or_else(|| usage(format_args!("{flag}: expected an http:// or https:// URL without a query or credentials")))
+}
+
 /// `anchor.failed`: anchoring an epoch of the ledger failed (`reason` is
 /// the anchor kind, `rfc3161` or `rekor`; `ledger_seq` the epoch's last
 /// entry). The error text is not in the event: stderr has it.

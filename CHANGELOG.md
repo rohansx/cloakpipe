@@ -26,6 +26,11 @@ may contain breaking changes; these are marked **Breaking**.
 - Decision ledger: an optional `session` member, and `session.open`,
   `session.update` and `session.close` events. Entries of a gate without
   sessions are unchanged, and existing verifiers accept the new ones.
+- `cloakpipe discover` lists the MCP servers Claude Code, Cursor, VS Code and
+  Codex are configured with on this machine, and which do not run behind the
+  gate. It prints no arguments, paths or credential values. `--json` prints a
+  `cloakpipe.inventory/v1`, and `--report URL --token-file FILE` uploads it;
+  nothing is sent without it ([docs/DISCOVER.md](docs/DISCOVER.md)).
 
 ### Changed
 

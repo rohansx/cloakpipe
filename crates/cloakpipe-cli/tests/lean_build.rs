@@ -46,7 +46,7 @@ fn release_level() -> Vec<String> {
 #[test]
 fn the_gate_and_regex_pii_commands_are_always_built() {
     let cmds = top_level();
-    for c in ["start", "test", "scan", "mcp", "mcp-proxy", "release", "anchor", "action", "approve", "operations"] {
+    for c in ["start", "test", "scan", "mcp", "mcp-proxy", "release", "anchor", "action", "approve", "operations", "discover"] {
         assert!(cmds.iter().any(|x| x == c), "`{c}` missing from {cmds:?}");
     }
     let release = release_level();
