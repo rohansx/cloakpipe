@@ -94,15 +94,21 @@ impl Decider {
     }
 
     fn post(&self, path: &str, body: Value) -> (u16, Value) {
-        let resp = reqwest::blocking::Client::builder()
+        self.post_raw(path, body.to_string(), &[])
+    }
+
+    fn post_raw(&self, path: &str, body: String, headers: &[(&str, &str)]) -> (u16, Value) {
+        let mut req = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap()
             .post(format!("{}{path}", self.base))
             .header("Content-Type", "application/json")
-            .body(body.to_string())
-            .send()
-            .unwrap();
+            .body(body);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let resp = req.send().unwrap();
         let status = resp.status().as_u16();
         (
             status,
@@ -251,6 +257,175 @@ fn health_lists_the_declared_tools_and_the_mode() {
     let shadowed = d.decide("send_email", email("dana.assistant@inbox-mail.example"));
     assert_eq!(shadowed["decision"], "allow", "{shadowed}");
     assert_eq!(shadowed["mode"], "shadow");
+}
+
+/// The state of the only operation in the store.
+fn operation_state(dir: &Path) -> String {
+    let out = bin()
+        .args(["operations", "list", "--operations-db"])
+        .arg(dir.join("ops.db"))
+        .output()
+        .unwrap();
+    let rows: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows[0]["state"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_call_id_from_before_a_restart_settles_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Decider::start(dir.path(), &[]);
+    let stale = d.decide("send_email", email("dana@customer.example"))["call"].clone();
+    assert!(stale.as_u64().unwrap() < 1 << 53, "exact in a JavaScript number");
+    d.stop();
+    // The outcome never came: unknown, and a retry waits for an operator.
+    assert_eq!(operation_state(dir.path()), "unknown");
+
+    let d = Decider::start(dir.path(), &[]);
+    let retry = d.decide("send_email", email("dana@customer.example"));
+    assert_eq!(retry["reason"], "reconcile_before_retry", "{retry}");
+    let read = d.decide("read_ticket", json!({"ticket_id": "T-1042"}));
+    assert_eq!(read["decision"], "allow", "{read}");
+    // A late report from the first run, and guesses, settle no call of this one.
+    for call in [stale, json!(1), json!(2), json!(3)] {
+        let (status, body) = d.post("/outcome", json!({"call": call, "result": "sent"}));
+        assert_eq!(status, 404, "{call}: {body}");
+    }
+    let (status, _) = d.post("/outcome", json!({"call": read["call"], "result": "ticket"}));
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn a_killed_gate_leaves_the_operation_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Decider::start(dir.path(), &[]);
+    d.decide("send_email", email("dana@customer.example"));
+    drop(d); // SIGKILL: no exit sweep
+    let d = Decider::start(dir.path(), &[]);
+    assert_eq!(operation_state(dir.path()), "unknown");
+    let retry = d.decide("send_email", email("dana@customer.example"));
+    assert_eq!(retry["reason"], "reconcile_before_retry", "{retry}");
+}
+
+#[test]
+fn an_outcome_that_does_not_say_what_happened_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Decider::start(dir.path(), &[]);
+    let call = d.decide("send_email", email("dana@customer.example"))["call"].clone();
+    for body in [
+        json!({"call": call}),
+        json!({"call": call, "is_error": true}),
+        json!({"call": call, "result": "bounced", "is_error": "true"}),
+        json!({"call": call, "error": {"message": "timeout"}}),
+    ] {
+        let (status, answer) = d.post("/outcome", body.clone());
+        assert_eq!(status, 400, "{body}: {answer}");
+    }
+    assert_eq!(operation_state(dir.path()), "in_flight");
+    // `is_error` holds for a result that is already an MCP result.
+    let result = json!({"content": [{"type": "text", "text": "bounced"}]});
+    let (status, _) = d.post("/outcome", json!({"call": call, "result": result, "is_error": true}));
+    assert_eq!(status, 200);
+    assert_eq!(operation_state(dir.path()), "failed");
+    // A result that merely has a `content` field is not an MCP result.
+    let call = d.decide("send_email", email("dana@customer.example"))["call"].clone();
+    d.post("/outcome", json!({"call": call, "result": {"content": "sent"}}));
+    let replay = d.decide("send_email", email("dana@customer.example"));
+    assert_eq!(replay["decision"], "replay", "{replay}");
+    assert_eq!(replay["result"]["content"][0]["text"], r#"{"content":"sent"}"#, "{replay}");
+}
+
+#[test]
+fn the_token_and_origin_are_checked_as_on_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "s3cret-token\n").unwrap();
+    let d = Decider::start(dir.path(), &["--listen-token-file", &token.to_string_lossy()]);
+    let auth = ("Authorization", "Bearer s3cret-token");
+    let decide = json!({"tool": "read_ticket", "arguments": {"ticket_id": "T-1042"}}).to_string();
+    for path in ["/decide", "/outcome"] {
+        for headers in [&[][..], &[("Authorization", "Bearer wrong")]] {
+            assert_eq!(d.post_raw(path, decide.clone(), headers).0, 401, "{path} {headers:?}");
+        }
+        assert_eq!(d.post_raw(path, decide.clone(), &[auth, ("Origin", "https://evil.example")]).0, 403, "{path}");
+    }
+    assert_eq!(d.post_raw("/decide", decide, &[auth]).1["decision"], "allow");
+    // There is no MCP server behind this listener.
+    assert_eq!(d.post_raw("/mcp", "{}".into(), &[auth]).0, 404);
+    // Health needs no token, but only a caller with it sees the tools.
+    let health = |token: &str| -> Value {
+        let url = format!("{}/health", d.base);
+        reqwest::blocking::Client::new().get(url).header("Authorization", token).send().unwrap().json().unwrap()
+    };
+    assert_eq!(health("")["status"], "ok");
+    assert!(health("").get("tools").is_none(), "{}", health(""));
+    assert!(health(auth.1)["tools"].is_array());
+}
+
+#[test]
+fn unreadable_and_oversized_bodies_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Decider::start(dir.path(), &[]);
+    let nan = r#"{"tool": "issue_refund", "arguments": {"amount": NaN}}"#;
+    for body in ["", "{", "[]", "null", nan, r#"{"tool": 7}"#, r#"{"tool": "read_ticket", "arguments": []}"#] {
+        assert_eq!(d.post_raw("/decide", body.into(), &[]).0, 400, "{body}");
+    }
+    let big = json!({"tool": "read_ticket", "arguments": {"ticket_id": "x".repeat(3 << 20)}});
+    assert_eq!(d.post("/decide", big).0, 413);
+}
+
+#[test]
+fn a_decision_that_cannot_be_recorded_is_a_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger.db");
+    let d = Decider::start(dir.path(), &["--ledger-db", &ledger.to_string_lossy()]);
+    let db = rusqlite::Connection::open(&ledger).unwrap();
+    db.execute_batch("CREATE TRIGGER full BEFORE INSERT ON decisions BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
+    let refused = d.decide("send_email", email("dana@customer.example"));
+    assert_eq!(refused["decision"], "deny", "{refused}");
+    assert_eq!(refused["reason"], "fail_closed");
+    assert!(refused.get("call").is_none(), "{refused}");
+    // It never ran, so it may be retried once the ledger is back.
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    assert_eq!(d.decide("send_email", email("dana@customer.example"))["decision"], "allow");
+}
+
+#[test]
+fn decide_refuses_flags_it_could_not_honour() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = ["mcp-proxy", "--listen", "127.0.0.1:0", "--decide"];
+    let manifest = example("cloakpipe.manifest.yaml");
+    for extra in [
+        // The framework runs the tool with its own arguments: nothing masks them.
+        &["--manifest", manifest.as_str(), "--operations-db", "ops.db", "--transform", "pii"][..],
+        &["--manifest", manifest.as_str(), "--operations-db", "ops.db", "--tools-lock", "tools.lock"],
+        &["--manifest", manifest.as_str(), "--operations-db", "ops.db", "--upstream-header", "X: y"],
+        // No contract: it would allow everything.
+        &[],
+    ] {
+        let mut child = bin()
+            .current_dir(dir.path())
+            .env("CLOAKPIPE_HOME", dir.path().join("home"))
+            .env("CLOAKPIPE_VAULT_KEY", "00".repeat(32))
+            .args(base)
+            .args(extra)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut code = None;
+        for _ in 0..100 {
+            code = child.try_wait().unwrap();
+            if code.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(code.and_then(|c| c.code()), Some(2), "{extra:?}");
+    }
 }
 
 #[test]
