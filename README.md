@@ -33,7 +33,7 @@ state in local SQLite files and needs no account or network service.
 ## Install
 
 ```bash
-cargo install --locked cloakpipe-cli@0.15.0     # installs `cloakpipe`
+cargo install --locked cloakpipe-cli@0.16.0     # installs `cloakpipe`
 ```
 
 Static Linux binaries are attached to each
@@ -48,7 +48,7 @@ an `export_customers` tool it was never given. The gate refuses both, lets
 the legitimate email through, and holds a 350 refund for approval.
 
 ```bash
-git clone --branch v0.15.0 https://github.com/rohansx/cloakpipe && cd cloakpipe
+git clone --branch v0.16.0 https://github.com/rohansx/cloakpipe && cd cloakpipe
 ```
 
 The agent is played by `printf`, and the tool server by a 60-line Python

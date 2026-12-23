@@ -31,6 +31,11 @@ use std::time::{Duration, Instant};
 /// lets a call through when its hook times out, so this must end well before.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// Cedar refuses to evaluate with less than 100 KiB of stack left, and in a
+/// static (musl) build the main thread looks that small, so every call was
+/// refused. A thread has the stack it asks for.
+const STACK: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Args)]
 pub struct HookArgs {
     /// Manifest the built-in tools run under: tools are Claude Code's tool
@@ -57,8 +62,10 @@ pub fn run(a: HookArgs) -> i32 {
     // A panic message could quote an argument, and a panic's exit code (101)
     // would let the call through.
     std::panic::set_hook(Box::new(|_| eprintln!("error: internal error")));
-    match std::panic::catch_unwind(|| run_inner(&a)) {
-        Ok(Ok(())) => 0,
+    // A panic, or a thread that cannot start, is an error like any other.
+    let done = std::thread::Builder::new().stack_size(STACK).spawn(move || run_inner(&a)).map(|t| t.join());
+    match done {
+        Ok(Ok(Ok(()))) => 0,
         // The error is already on stderr. Exit 2 blocks the call, and Claude
         // Code shows stderr to the model.
         _ => {

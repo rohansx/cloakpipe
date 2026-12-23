@@ -9,6 +9,12 @@ may contain breaking changes; these are marked **Breaking**.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-23
+
+Most of what a coding agent does never passes through an MCP server.
+`cloakpipe audit` shows what your agents already did, and `cloakpipe hook`
+puts Claude Code's built-in tools under the same contract, policy and ledger.
+
 ### Added
 
 - `mcp-proxy --listen ADDR --decide`: decisions for an agent framework that
@@ -853,7 +859,8 @@ the lean gate. Licence: MIT only.
 
 - First release: privacy middleware for LLM and RAG pipelines.
 
-[Unreleased]: https://github.com/rohansx/cloakpipe/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/rohansx/cloakpipe/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/rohansx/cloakpipe/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/rohansx/cloakpipe/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/rohansx/cloakpipe/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/rohansx/cloakpipe/compare/v0.12.0...v0.13.0
