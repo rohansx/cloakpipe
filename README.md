@@ -154,6 +154,10 @@ so you do not have to write it by hand. Reference:
 [docs/MANIFEST.md](docs/MANIFEST.md), [docs/POLICY.md](docs/POLICY.md),
 [docs/INFER.md](docs/INFER.md).
 
+Not sure which tools your agents call? `cloakpipe audit` reads the session
+files Claude Code and Codex keep on your disk, reports what the agents did,
+and exports the calls for `infer`: [docs/AUDIT.md](docs/AUDIT.md).
+
 ## Enforce
 
 `cloakpipe mcp-proxy --upstream "<server command>" --manifest <file>` runs
@@ -244,6 +248,10 @@ refused when called, and the agent sees the reason as a tool error.
 Decisions go to `~/.cloakpipe/ledger.db`; `cloakpipe ledger entries` shows
 them.
 
+An MCP gate does not see a host's built-in tools (shell, file edits,
+fetches). For Claude Code, `cloakpipe hook` puts those under the same kind
+of manifest: [`examples/claude-code-hook`](examples/claude-code-hook/README.md).
+
 ## What it is not
 
 - **Not a prompt-injection detector.** It does not read prompts or judge
@@ -268,6 +276,7 @@ this repository:
 | Cedar policies and counters | [docs/POLICY.md](docs/POLICY.md) |
 | Contracts, approvals, operations, the ledger | [docs/ACTION_BOUNDARY.md](docs/ACTION_BOUNDARY.md) |
 | Drafting a contract from shadow traffic | [docs/INFER.md](docs/INFER.md) |
+| What local coding agents already did | [docs/AUDIT.md](docs/AUDIT.md) |
 | Attack proof against a live agent | [docs/PROVE.md](docs/PROVE.md) |
 | MCP over HTTP | [docs/HTTP.md](docs/HTTP.md) |
 | Approval brokers | [docs/APPROVALS.md](docs/APPROVALS.md) |
