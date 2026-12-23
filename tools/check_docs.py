@@ -59,19 +59,18 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Documents that must exist, with phrases each must contain.
 REQUIRED = {
+    # The README is the short version: the long reference lives in GUIDE and HOSTS.
     "README.md": [
-        "Model proposes. Code disposes.",
-        "## Declare",
-        "## Enforce",
-        "## Prove",
+        "Models propose. Rules decide.",
+        "## Quickstart",
+        "## How it works",
         "claude mcp add",
-        ".mcp.json",
-        ".cursor/mcp.json",
-        "~/.codex/config.toml",
         "## What it is not",
         "## Roadmap",
         "<!-- check-docs: run quickstart",
     ],
+    "docs/GUIDE.md": ["## Declare", "## Enforce", "## Prove"],
+    "docs/HOSTS.md": ["claude mcp add", ".mcp.json", ".cursor/mcp.json", "~/.codex/config.toml"],
     "docs/MANIFEST.md": ["one_of_context", "idempotency_key", "approval", "undeclared_argument"],
     "docs/POLICY.md": ["principal", "context.counters", "@approval", "policy_denied", "fail_closed"],
     "docs/THREAT_MODEL.md": ["## In scope", "## Out of scope"],
