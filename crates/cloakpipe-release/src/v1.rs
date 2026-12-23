@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub use crate::rules::{parse_duration, ApprovalRule, Condition, Effect, IdempotencyKey};
+pub use crate::rules::{parse_duration, ApprovalRule, Condition, Effect, IdempotencyKey, Quorum};
 
 /// The conventional file name.
 pub const FILE_NAME: &str = "cloakpipe.manifest.yaml";
@@ -188,10 +188,36 @@ struct RawTool {
 struct RawApproval {
     when: Option<String>,
     #[serde(default)]
-    approvers: Vec<String>,
+    approvers: RawApprovers,
     ttl: Option<String>,
     #[serde(default)]
     show: Vec<String>,
+}
+
+/// `approvers: [routes]`, or `approvers: {from: [key ids or groups], count: N}`.
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "approval.approvers: expected a list of strings, or {from: [strings], count: a whole number}")]
+enum RawApprovers {
+    Routes(Vec<String>),
+    Quorum(RawQuorum),
+}
+
+impl Default for RawApprovers {
+    fn default() -> Self {
+        RawApprovers::Routes(Vec::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQuorum {
+    from: Vec<String>,
+    #[serde(default = "one")]
+    count: usize,
+}
+
+fn one() -> usize {
+    1
 }
 
 /// One argument's constraint, as written in a v1 manifest.
@@ -313,9 +339,17 @@ impl RawTool {
                     }
                     None => None,
                 };
-                if a.approvers.iter().any(|r| r.trim().is_empty()) {
+                let (approvers, count) = match a.approvers {
+                    RawApprovers::Routes(routes) => (routes, None),
+                    RawApprovers::Quorum(q) => (q.from, Some(q.count)),
+                };
+                if approvers.iter().any(|r| r.trim().is_empty()) {
                     return Err(format!("{tool}: approval.approvers has an empty entry"));
                 }
+                let quorum = match count {
+                    Some(count) => Quorum::new(&approvers, count).map_err(|e| format!("{tool}: approval.approvers: {e}"))?,
+                    None => None,
+                };
                 let ttl_secs = match a.ttl {
                     Some(t) => Some(parse_duration(&t).map_err(|e| format!("{tool}: approval.ttl: {e}"))?),
                     None => None,
@@ -336,7 +370,7 @@ impl RawTool {
                         return Err(format!("{tool}: approval.show lists {name:?} twice"));
                     }
                 }
-                Some(ApprovalRule { when, approvers: a.approvers, ttl_secs, show: a.show })
+                Some(ApprovalRule { when, approvers, quorum, ttl_secs, show: a.show })
             }
             None => None,
         };

@@ -618,6 +618,10 @@ impl Interceptor {
                         if let Some(a) = &approval {
                             // The receipt's digest, never the call fingerprint.
                             draft.approval = Some(format!("sha256:{}", hex(&a.receipt_digest)));
+                            if !a.co_receipts.is_empty() {
+                                let all = std::iter::once(&a.receipt_digest).chain(&a.co_receipts);
+                                draft.approvals = Some(all.map(|d| format!("sha256:{}", hex(d))).collect());
+                            }
                         }
                         if draft.operation_id.is_none() {
                             draft.operation_id = operation
@@ -722,6 +726,9 @@ impl Interceptor {
                                     if let Some(req) = gate.approval_request_in(s, &tool, arguments) {
                                         data["approvers"] = serde_json::json!(req.approvers);
                                         data["fingerprint"] = Value::String(req.fingerprint);
+                                        if let Some(n) = req.required {
+                                            data["required"] = serde_json::json!(n);
+                                        }
                                     }
                                     // With a broker: file the request (queued, never
                                     // awaited) and tell the agent to retry later.

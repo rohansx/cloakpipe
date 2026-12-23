@@ -4,7 +4,7 @@
 //! approval.
 
 use cloakpipe_release::contract::{Violation, ViolationCode};
-use cloakpipe_release::v1::{detect, parse_duration, Condition, Effect, Manifest, ManifestKind};
+use cloakpipe_release::v1::{detect, parse_duration, Condition, Effect, Manifest, ManifestKind, Quorum};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -367,6 +367,66 @@ fn bad_approval_show_is_refused_at_load() {
     assert!(one_tool(&format!("{{ {args}, approval: {{ show: amount }} }}")).is_err());
     assert!(one_tool(&format!("{{ {args}, approval: {{ show: [1] }} }}")).is_err());
     assert!(one_tool(&format!("{{ {args}, approval: {{ show: [amount] }} }}")).is_ok());
+}
+
+const KEY_A: &str = "ed25519:00112233445566aa";
+const KEY_B: &str = "ed25519:00112233445566bb";
+
+#[test]
+fn approvers_may_name_the_keys_and_how_many_must_sign() {
+    let quorum = |approvers: &str| {
+        let m = one_tool(&format!("{{ approval: {{ approvers: {approvers} }} }}")).unwrap();
+        let rule = m.rule("t").unwrap();
+        (rule.approval.as_ref().unwrap().approvers.clone(), rule.quorum(Some(&json!({}))).cloned())
+    };
+    let (routes, q) = quorum(&format!("{{ from: [\"{KEY_A}\", \"{KEY_B}\"], count: 2 }}"));
+    assert_eq!(routes, [KEY_A, KEY_B]);
+    assert_eq!(q, Some(Quorum { count: 2, keys: vec![KEY_A.into(), KEY_B.into()] }));
+    // Listed keys bind even when one is enough; a group does not say who is in it.
+    assert_eq!(quorum(&format!("{{ from: [\"{KEY_A}\", \"{KEY_B}\"] }}")).1.map(|q| (q.count, q.keys.len())), Some((1, 2)));
+    assert_eq!(quorum("{ from: [\"slack:#leads\"], count: 3 }").1, Some(Quorum { count: 3, keys: vec![] }));
+    assert_eq!(quorum("{ from: [\"slack:#leads\"], count: 1 }").1, None);
+    // The list form is what it always was: routes, and one receipt.
+    assert_eq!(quorum(&format!("[\"{KEY_A}\"]")), (vec![KEY_A.to_string()], None));
+}
+
+#[test]
+fn a_quorum_applies_only_when_the_condition_holds() {
+    let m = one_tool("{ args: { n: { type: number } }, approval: { when: \"n > 100\", approvers: { from: [g], count: 2 } } }").unwrap();
+    let rule = m.rule("t").unwrap();
+    assert!(rule.quorum(Some(&json!({"n": 100}))).is_none());
+    assert_eq!(rule.quorum(Some(&json!({"n": 101}))).map(|q| q.count), Some(2));
+    assert_eq!(rule.quorum(None).map(|q| q.count), Some(2), "a condition that cannot be evaluated holds");
+}
+
+#[test]
+fn a_quorum_that_makes_no_sense_is_refused_at_load() {
+    let cases = [
+        (format!("{{ from: [\"{KEY_A}\", \"{KEY_B}\"], count: 0 }}"), "at least 1"),
+        (format!("{{ from: [\"{KEY_A}\", \"{KEY_B}\"], count: 3 }}"), "only 2 keys"),
+        (format!("{{ from: [\"{KEY_A}\", \"{KEY_A}\"], count: 2 }}"), "twice"),
+        (format!("{{ from: [\"{KEY_A}\", \"slack:#leads\"], count: 2 }}"), "mixes"),
+        ("{ from: [\"ed25519:abc\"], count: 1 }".into(), "not a key id"),
+        ("{ from: [\"ED25519:00112233445566AA\"], count: 1 }".into(), "not a key id"),
+        ("{ from: [], count: 1 }".into(), "at least one approver"),
+        ("{ from: [\" \"], count: 1 }".into(), "empty entry"),
+        ("{ count: 2 }".into(), "approval.approvers"),
+        ("{ from: [g], count: -1 }".into(), "approval.approvers"),
+        ("{ from: [g], count: 1.5 }".into(), "approval.approvers"),
+        ("{ from: [g], count: two }".into(), "approval.approvers"),
+        ("{ from: [g], cuont: 2 }".into(), "approval.approvers"),
+    ];
+    for (approvers, why) in cases {
+        let e = one_tool(&format!("{{ approval: {{ approvers: {approvers} }} }}")).expect_err(&approvers);
+        assert!(e.contains(why), "{approvers}: {e}");
+    }
+}
+
+/// The digest is what approvals, ledgers and certifications bind to: this
+/// one was computed before quorums existed.
+#[test]
+fn a_manifest_without_a_quorum_keeps_its_digest() {
+    assert_eq!(support().digest().to_string(), "sha256:3fdc92bc2795f9f870295a3c1edc7c680f3654702e27d0f44fe12c7fb0aec4e0");
 }
 
 /// A broker shows an approver scalar values (Cloud refuses a request whose

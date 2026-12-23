@@ -126,6 +126,17 @@ impl StubBroker {
     /// `keyid`), valid for `ttl` seconds from `approved_at_offset` seconds
     /// from now. Returns the envelope.
     pub fn approve_with(&self, fingerprint: &str, key: &SigningKey, keyid: &str, approved_at_offset: i64, ttl: i64) -> Value {
+        let envelope = self.sign(fingerprint, key, keyid, approved_at_offset, ttl, &uuid::Uuid::new_v4().to_string());
+        self.finish(json!({
+            "request_id": req_id(fingerprint),
+            "fingerprint": fingerprint,
+            "status": "approved",
+            "envelope": envelope,
+        }));
+        envelope
+    }
+
+    fn sign(&self, fingerprint: &str, key: &SigningKey, keyid: &str, approved_at_offset: i64, ttl: i64, operation: &str) -> Value {
         let req = self.request(fingerprint).expect("a request for this fingerprint");
         let hex = fingerprint.trim_start_matches("sha256:");
         let mut raw = [0u8; 32];
@@ -136,19 +147,20 @@ impl StubBroker {
             release: req["release_digest"].as_str().unwrap().to_string(),
             tool: req["tool"].as_str().unwrap().to_string(),
             task_id: req["task_id"].as_str().unwrap().to_string(),
-            operation_id: uuid::Uuid::new_v4().to_string(),
+            operation_id: operation.to_string(),
             approver: keyid.to_string(),
             approved_at: rfc3339(approved),
             not_after: rfc3339(approved + chrono::Duration::seconds(ttl)),
         };
-        let envelope = serde_json::to_value(sign_approval(&fp, &a, key, keyid)).unwrap();
-        self.finish(json!({
-            "request_id": req_id(fingerprint),
-            "fingerprint": fingerprint,
-            "status": "approved",
-            "envelope": envelope,
-        }));
-        envelope
+        serde_json::to_value(sign_approval(&fp, &a, key, keyid)).unwrap()
+    }
+
+    /// Approve as several people: one receipt per key, for one operation.
+    pub fn approve_all(&self, fingerprint: &str, keys: &[(&SigningKey, &str)]) -> Vec<Value> {
+        let operation = uuid::Uuid::new_v4().to_string();
+        let envelopes: Vec<Value> = keys.iter().map(|(key, keyid)| self.sign(fingerprint, key, keyid, 0, 900, &operation)).collect();
+        self.finish(json!({ "request_id": req_id(fingerprint), "fingerprint": fingerprint, "status": "approved", "envelopes": envelopes }));
+        envelopes
     }
 
     /// Approve as `key` for the request's ttl (900 s without one).

@@ -363,3 +363,63 @@ fn approval_flags_must_come_together_and_need_a_manifest() {
         assert!(r.seen.is_none(), "{flags:?}: the upstream must not start");
     }
 }
+
+/// Two people approve on the command line: each writes a receipt of their
+/// own, for the same operation, and the gate needs both.
+#[test]
+fn two_approvers_sign_the_same_call_with_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let keys: Vec<(String, String)> = ["dana", "eve", "mallory"]
+        .iter()
+        .map(|who| {
+            let file = p(d, &format!("{who}.json"));
+            let public: Value = serde_json::from_str(&run_ok(d, &["release", "keygen", "--out", &file])).unwrap();
+            (file, public["keyid"].as_str().unwrap().to_string())
+        })
+        .collect();
+    let manifest = p(d, "cloakpipe.manifest.yaml");
+    std::fs::write(
+        &manifest,
+        format!(
+            "release: r\nversion: \"1\"\ntools:\n  crm.patch:\n    args: {{ n: {{ type: integer }} }}\n    \
+             approval: {{ approvers: {{ from: [\"{}\", \"{}\"], count: 2 }}, ttl: 15m }}\n",
+            keys[0].1, keys[1].1
+        ),
+    )
+    .unwrap();
+    let task = write_json(d, "task.json", &json!({"taskId": "t-1"}));
+    let args_file = write_json(d, "args.json", &json!({"n": 1}));
+    let out = p(d, "approvals");
+    let approve = |key: &str| {
+        cli(d, &["approve", "--manifest", &manifest, "--tool", "crm.patch", "--args", &args_file, "--task-context", &task, "--key", key, "--out", &out])
+    };
+    let run = || {
+        let flags = ["--manifest", &manifest, "--task-context", &task, "--approvals", &out, "--approver-key", &keys[0].0, "--approver-key", &keys[1].0];
+        proxy(d, &flags, &[call(1, json!({"n": 1}))])
+    };
+    let (code, first, err) = approve(&keys[0].0);
+    assert_eq!(code, 0, "{err}");
+    let first: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["required"], 2, "{first}");
+    assert_eq!(refusal(&run().msgs, 1).as_deref(), Some("approval_required"), "one of two");
+
+    let (code, _, err) = approve(&keys[2].0);
+    assert!(code == 1 && err.contains("may not approve"), "{code} {err}");
+
+    let second: Value = serde_json::from_str(&approve(&keys[1].0).1).unwrap();
+    assert_eq!(second["operationId"], first["operationId"], "both approve one operation");
+    assert_ne!(second["receipt"], first["receipt"]);
+    let r = run();
+    assert_eq!(refusal(&r.msgs, 1), None, "{:?} {}", r.msgs, r.err);
+    let entry = r.ledger.iter().find(|e| e.approval.is_some()).expect("recorded");
+    let mut recorded = entry.approvals.clone().expect("both receipts");
+    let mut digests = vec![first["digest"].as_str().unwrap().to_string(), second["digest"].as_str().unwrap().to_string()];
+    recorded.sort();
+    digests.sort();
+    assert_eq!(recorded, digests);
+
+    // With one of the two keys the gate could never let a call through.
+    let r = proxy(d, &["--manifest", &manifest, "--task-context", &task, "--approvals", &out, "--approver-key", &keys[0].0], &[]);
+    assert!(r.code == 2 && r.err.contains("needs 2 different approvers"), "{} {}", r.code, r.err);
+}

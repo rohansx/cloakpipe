@@ -212,6 +212,7 @@ fn an_approval_request_names_the_routes_and_the_call() {
         ApprovalRequest {
             approvers: vec!["slack:#support-leads".into()],
             fingerprint: fingerprint(&manifest().digest(), "issue_refund", &refund(350)).to_string(),
+            required: None,
         }
     );
     assert_eq!(g.approval_request("read_ticket", Some(&json!({"ticket_id": "T-1042"}))), None);

@@ -33,8 +33,12 @@ pub struct ApprovalRule {
     /// `None`: every call needs approval.
     pub when: Option<Condition>,
     /// Free-form routing strings (`slack:#support-leads`) for an external
-    /// broker; the gate reports them and never interprets them.
+    /// broker; the gate reports them and never interprets them. With
+    /// `approvers: {from, count}`, the entries of `from`.
     pub approvers: Vec<String>,
+    /// `approvers: {from, count}`: who must sign. `None`: one receipt, by
+    /// any approver key the gate trusts.
+    pub quorum: Option<Quorum>,
     /// The longest validity window (`notAfter - approvedAt`) a receipt for
     /// this tool may carry, in seconds.
     pub ttl_secs: Option<u64>,
@@ -42,6 +46,54 @@ pub struct ApprovalRule {
     /// see in a request, so a human can decide (default: none). Every
     /// other value stays on the gate's host.
     pub show: Vec<String>,
+}
+
+/// A stricter approval than one receipt by any trusted key: `count` is over
+/// 1, or `keys` is not empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quorum {
+    /// How many different approver keys must sign.
+    pub count: usize,
+    /// The only keys that count (`ed25519:<16 hex>`); empty: any approver
+    /// key the gate trusts.
+    pub keys: Vec<String>,
+}
+
+impl Quorum {
+    /// `approvers: {from, count}` in the manifest. Entries that are key ids
+    /// name the only keys that may sign; a group (`slack:#leads`) is a route,
+    /// whose members the gate cannot know, so the two do not mix.
+    pub(crate) fn new(from: &[String], count: usize) -> Result<Option<Self>, String> {
+        if count == 0 {
+            return Err("count must be at least 1".into());
+        }
+        if from.is_empty() {
+            return Err("from must name at least one approver".into());
+        }
+        if let Some(twice) = from.iter().enumerate().find(|(i, a)| from[..*i].contains(a)) {
+            return Err(format!("from lists {:?} twice", twice.1));
+        }
+        let keys: Vec<String> = from.iter().filter(|a| a.to_ascii_lowercase().starts_with(KEYID_PREFIX)).cloned().collect();
+        if let Some(bad) = keys.iter().find(|k| !is_keyid(k)) {
+            return Err(format!("{bad:?} is not a key id: expected ed25519: and 16 lowercase hex characters"));
+        }
+        if keys.is_empty() {
+            return Ok((count > 1).then_some(Self { count, keys }));
+        }
+        if keys.len() != from.len() {
+            return Err("from mixes key ids and groups: list either".into());
+        }
+        if count > keys.len() {
+            return Err(format!("count is {count}, but from lists only {} keys", keys.len()));
+        }
+        Ok(Some(Self { count, keys }))
+    }
+}
+
+const KEYID_PREFIX: &str = "ed25519:";
+
+fn is_keyid(s: &str) -> bool {
+    s.strip_prefix(KEYID_PREFIX).is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 impl ApprovalRule {

@@ -81,17 +81,18 @@ use cloakpipe_receipt::dsse::{Envelope, TrustedKey};
 use cloakpipe_receipt::dsse::parse_rfc3339;
 use cloakpipe_release::action::{derive_idempotent_operation_id, derive_operation_id, fingerprint, ToolCallFingerprint};
 use cloakpipe_release::contract::{self, ToolContract, ToolRule, ViolationCode};
-use cloakpipe_release::v1::{Limits, Manifest};
+use cloakpipe_release::v1::{Limits, Manifest, Quorum};
 use cloakpipe_release::{AgentRelease, Reference, ReleaseHash};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::broker::{denial_in_force, task_dir, ApprovalBroker, BrokerRequest, RequestStatus};
 use crate::operations::OperationStore;
+use crate::quorum::{self, Approver, Signed};
 use crate::session::{Call, Session, SessionError, SessionStore, IMPLICIT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,6 +290,8 @@ pub struct ApprovedCall {
     /// SHA-256 of the receipt file's bytes: what the ledger records
     /// (`approval`), so an auditor holding the receipt can match it.
     pub receipt_digest: [u8; 32],
+    /// The digests of a quorum's other receipts (empty for a single one).
+    pub co_receipts: Vec<[u8; 32]>,
     /// The receipt's `operationId`.
     pub operation_id: String,
     /// The call's fingerprint (operator state; never recorded in the ledger).
@@ -321,6 +324,9 @@ pub struct ApprovalRequest {
     pub approvers: Vec<String>,
     /// The call's fingerprint (`sha256:<hex>`): what a receipt must cover.
     pub fingerprint: String,
+    /// How many different approvers must sign, when the manifest sets a
+    /// quorum for this call.
+    pub required: Option<usize>,
 }
 
 /// Where approval receipts come from and who may sign them.
@@ -351,6 +357,9 @@ pub enum GateConfigError {
     PolicyNotLoaded,
     /// A task context (an implicit session) with explicit sessions.
     TaskContextWithSessions,
+    /// A tool's approval needs more approvers than there are trusted keys
+    /// that may sign: no call could ever be approved.
+    TooFewApprovers { tool: String, required: usize, trusted: usize },
 }
 
 impl std::fmt::Display for GateConfigError {
@@ -377,6 +386,10 @@ impl std::fmt::Display for GateConfigError {
             GateConfigError::TaskContextWithSessions => write!(
                 f,
                 "a gate with sessions takes no task context (--task-context): a call without a session would be decided against it"
+            ),
+            GateConfigError::TooFewApprovers { tool, required, trusted } => write!(
+                f,
+                "tool {tool:?} needs {required} different approvers, but only {trusted} of the keys given with --approver-key may approve it (the same key twice counts once)"
             ),
         }
     }
@@ -851,6 +864,7 @@ impl ToolGate {
             tool: tool.to_string(),
             task_id: session.task_id()?.to_string(),
             approvers: req.approvers,
+            quorum: rule.quorum(arguments).cloned(),
             ttl_secs: approval.and_then(|a| a.ttl_secs),
             shown: approval.map(|a| a.shown(arguments)).unwrap_or_default(),
             ledger_seq,
@@ -885,7 +899,8 @@ impl ToolGate {
     }
 
     /// Can the gate run? A contract tool with `sideEffect: true` needs an
-    /// operations store, and a manifest policy must be loaded.
+    /// operations store, a manifest policy must be loaded, and a quorum needs
+    /// enough trusted approver keys.
     pub fn ready(&self) -> Result<(), GateConfigError> {
         if self.operations.is_none() {
             if let Some((tool, _)) = self.rules.iter().find(|(_, r)| r.side_effect) {
@@ -894,6 +909,19 @@ impl ToolGate {
         }
         if self.policy_source.is_some() && self.policy.is_none() {
             return Err(GateConfigError::PolicyNotLoaded);
+        }
+        self.enough_approvers()
+    }
+
+    /// Whether every quorum can be reached with the trusted approver keys.
+    fn enough_approvers(&self) -> Result<(), GateConfigError> {
+        let Some(approvals) = &self.approvals else { return Ok(()) };
+        for (tool, rule) in &self.rules {
+            let Some(q) = rule.approval.as_ref().and_then(|a| a.quorum.as_ref()) else { continue };
+            let trusted = quorum::approvers(&approvals.approvers, Some(q)).len();
+            if trusted < q.count {
+                return Err(GateConfigError::TooFewApprovers { tool: tool.clone(), required: q.count, trusted });
+            }
         }
         Ok(())
     }
@@ -951,7 +979,7 @@ impl ToolGate {
         let approvers = self.approval_needed(rule, arguments, &verdict)?;
         let release: ReleaseHash = self.release.parse().ok()?;
         let fp = fingerprint(&release, tool, arguments.unwrap_or(&Value::Null));
-        Some(ApprovalRequest { approvers, fingerprint: fp.to_string() })
+        Some(ApprovalRequest { approvers, fingerprint: fp.to_string(), required: rule.quorum(arguments).map(|q| q.count) })
     }
 
     /// The release's manifest hash as bytes, for ledger binding.
@@ -1113,6 +1141,10 @@ impl ToolGate {
                 return Err(Denial::ApprovalDenied);
             }
         }
+        let quorum = rule.quorum(Some(arguments));
+        if let Some(q) = quorum.filter(|q| q.count > 1) {
+            return self.approve_quorum(session, rule, q, &Awaited { tool, fingerprint: fp, dir: &dir, now }, &approvals.approvers);
+        }
         // The file name is hex: nothing from the call reaches the path.
         let path = dir.join(format!("{}.approval.json", fp.hex()));
         let bytes = match std::fs::read(&path) {
@@ -1127,12 +1159,13 @@ impl ToolGate {
             return Err(Denial::TaskContextMissing { path: None });
         };
         let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| Denial::ApprovalInvalid)?;
+        let trusted = quorum::approvers(&approvals.approvers, quorum).concat();
         let check = ApprovalCheck {
             fingerprint: fp,
             release: &self.release,
             tool,
             task_id,
-            approvers: &approvals.approvers,
+            approvers: &trusted,
             now,
         };
         match verify_approval(&envelope, &check) {
@@ -1142,6 +1175,7 @@ impl ToolGate {
             }
             Ok(a) => Ok(ApprovedCall {
                 receipt_digest: Sha256::digest(&bytes).into(),
+                co_receipts: Vec::new(),
                 operation_id: a.operation_id,
                 fingerprint: fp,
             }),
@@ -1152,6 +1186,69 @@ impl ToolGate {
                 Err(Denial::ApprovalInvalid)
             }
         }
+    }
+
+    /// [`Self::approve`] for a call that needs several approvers: count the
+    /// different ones whose receipts verify for it now ([`crate::quorum`]).
+    /// Too few is `approval_required`, or `approval_invalid` when one of the
+    /// receipts does not verify. An expired one only does not count.
+    fn approve_quorum(&self, session: &Session, rule: &ToolRule, needed: &Quorum, call: &Awaited, trusted: &[TrustedKey]) -> Result<ApprovedCall, Denial> {
+        let Some(task_id) = session.task_id() else {
+            return Err(Denial::TaskContextMissing { path: None });
+        };
+        let approvers = quorum::approvers(trusted, Some(needed));
+        let check =
+            ApprovalCheck { fingerprint: call.fingerprint, release: &self.release, tool: call.tool, task_id, approvers: &[], now: call.now };
+        let hex = call.fingerprint.hex();
+        let own = approvers.iter().flatten().map(|k| quorum::receipt_name(&hex, &k.public_key));
+        let names: BTreeSet<String> = own.chain([format!("{hex}.approval.json")]).collect();
+        let (mut signed, mut refused) = (Vec::new(), false);
+        for name in names {
+            match read_signed(&call.dir.join(name), rule, &approvers, &check) {
+                Ok(found) => signed.extend(found),
+                Err(reason) => {
+                    // Receipt diagnostics only: never argument values.
+                    tracing::warn!(reason, "approval receipt rejected");
+                    refused = true;
+                }
+            }
+        }
+        let Some(receipts) = quorum::complete(signed, needed.count) else {
+            return Err(if refused { Denial::ApprovalInvalid } else { Denial::ApprovalRequired });
+        };
+        let digests: Vec<[u8; 32]> = receipts.iter().map(|s| s.receipt).collect();
+        let (Some(first), Some((digest, others))) = (receipts.first(), digests.split_first()) else { return Err(Denial::ApprovalRequired) };
+        Ok(ApprovedCall {
+            receipt_digest: *digest,
+            co_receipts: others.to_vec(),
+            operation_id: first.approval.operation_id.clone(),
+            fingerprint: call.fingerprint,
+        })
+    }
+}
+
+/// The call a quorum's receipts must be for, and where they are.
+struct Awaited<'a> {
+    tool: &'a str,
+    fingerprint: ToolCallFingerprint,
+    dir: &'a Path,
+    now: &'a str,
+}
+
+/// The receipt in the file `path`, verified, with its digest. `Ok(None)`: no
+/// such file, or it has expired.
+fn read_signed(path: &Path, rule: &ToolRule, approvers: &[Approver], check: &ApprovalCheck) -> Result<Option<Signed<[u8; 32]>>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("unreadable: {e}")),
+    };
+    let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| "not a DSSE envelope")?;
+    match quorum::signer(&envelope, approvers, check) {
+        Ok((_, a)) if !within_ttl(rule, &a.approved_at, &a.not_after) => Err("its validity window exceeds the tool's approval ttl".into()),
+        Ok((approver, approval)) => Ok(Some(Signed { approver, approval, receipt: Sha256::digest(&bytes).into() })),
+        Err(ApprovalError::Expired) => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
 }
 

@@ -212,7 +212,7 @@ fn an_approval_annotation_requires_a_receipt() {
     let fp = fingerprint(&g.release().parse().unwrap(), "issue_refund", &refund(150)).to_string();
     assert_eq!(
         g.approval_request("issue_refund", Some(&refund(150))),
-        Some(ApprovalRequest { approvers: vec!["slack:#support-leads".into()], fingerprint: fp })
+        Some(ApprovalRequest { approvers: vec!["slack:#support-leads".into()], fingerprint: fp, required: None })
     );
     // 450: both require it; the routes are merged, the manifest's first.
     let req = g.approval_request("issue_refund", Some(&refund(450))).unwrap();
