@@ -456,3 +456,49 @@ fn epochs_of_an_earlier_gate_key_are_skipped_once_and_block_nothing() {
     assert!(sched.flush().unwrap().is_empty());
     assert_eq!(*asked.lock().unwrap(), [1]);
 }
+
+#[test]
+fn an_epoch_called_invalid_waits_alone_and_an_outage_holds_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, k) = (store(&dir), key());
+    // More invalid epochs than one batch holds, then a good one.
+    for _ in 0..26 {
+        append(&mut s, &k, 1);
+        s.seal_epoch(&k, now()).unwrap().unwrap();
+    }
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_down = down.clone();
+    let witness = move |h: &EpochHead, _: &[u8; 32]| {
+        log.lock().unwrap().push(h.epoch);
+        match h.epoch {
+            _ if is_down.load(std::sync::atomic::Ordering::Relaxed) => WitnessReply::Failed("down".into()),
+            0..=24 => WitnessReply::Invalid("invalid".into()),
+            _ => WitnessReply::Signed(envelope(h)),
+        }
+    };
+    let policy = AnchorPolicy { every: Some(1), interval: None, retry: Duration::from_secs(30) };
+    let anchorer = Anchorer::new(None, None).with_witness(Box::new(witness), vec![]);
+    let t = Instant::now();
+    let mut sched = AnchorScheduler::new(store(&dir), key(), anchorer, policy, t);
+    let mut asked_at = |secs: u64| {
+        asked.lock().unwrap().clear();
+        sched.tick(t + Duration::from_secs(secs)).unwrap();
+        asked.lock().unwrap().clone()
+    };
+    assert_eq!(asked_at(0), (0..20).collect::<Vec<_>>());
+    // A backlog goes on after the pause between batches, and past them all.
+    assert_eq!(asked_at(15), (20..26).collect::<Vec<_>>());
+    assert!(s.epochs().unwrap()[25].witness.is_some());
+    // A new epoch goes first; then those whose own wait is over.
+    append(&mut s, &k, 1);
+    let got = asked_at(30);
+    assert_eq!((got[0], got.len()), (26, 20), "{got:?}");
+    // An outage stops at the first epoch asked about.
+    down.store(true, std::sync::atomic::Ordering::Relaxed);
+    append(&mut s, &k, 1);
+    append(&mut s, &k, 1);
+    assert_eq!(asked_at(60), [27]);
+    assert_eq!(asked_at(61), Vec::<u64>::new());
+}

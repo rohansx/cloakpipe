@@ -92,8 +92,8 @@ cloakpipe mcp-proxy --manifest release.yaml --upstream "…" \
   tool, argument or decision is sent.
 - Epochs signed by an earlier gate key are not sent: the ledger does not have
   that key's public part. The gate logs `witness.skipped` once, and they stay
-  without a countersignature. Before replacing a gate key, stop the gate and
-  check that the last epoch was witnessed (`witness.ok`).
+  without a countersignature. Rotate the gate key after the last
+  epoch is witnessed: stop the gate, and check for its `witness.ok`.
 - `--witness` alone seals an epoch every 10 minutes and on exit, and uses no
   TSA or Rekor. With `--anchor-every` or `--anchor-interval` the epochs are
   anchored too, as above. Epochs sealed before the flag was set are sent as
@@ -107,7 +107,9 @@ cloakpipe mcp-proxy --manifest release.yaml --upstream "…" \
 - This runs on the anchoring thread. A witness that is slow or down never
   delays or changes a decision. The gate logs `witness.failed`, raises no
   event, and asks again after 30 seconds, then after twice as long each time up
-  to an hour, and by later runs. A server that answers 404 does not witness:
+  to an hour, and by later runs. An outage holds up the epochs after it. An
+  epoch the witness calls invalid (HTTP 422) waits alone, and later ones go
+  ahead. A server that answers 404 does not witness:
   the gate says so once and stops asking until it is restarted.
 - **`ERROR: witness.conflict`** (HTTP 409 with `"error": "witness_conflict"`;
   any other 409 is retried like an outage) means the witness has

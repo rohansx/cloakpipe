@@ -38,7 +38,9 @@ pub enum WitnessReply {
     Conflict,
     /// It does not witness ledgers; not asked again in this run.
     Unsupported,
-    /// No answer this time.
+    /// It calls this epoch invalid: asked again later, on its own.
+    Invalid(String),
+    /// No answer this time; the epochs after it wait too.
     Failed(String),
 }
 
@@ -199,6 +201,9 @@ pub struct AnchorScheduler {
     /// When the witness may be asked again, and its failures in a row.
     witness_after: Option<Instant>,
     witness_failures: u32,
+    /// Epochs the witness called invalid: when to ask again, and how often it
+    /// did. They hold up no other epoch.
+    invalid: HashMap<u64, (Instant, u32)>,
     /// Epochs whose stored countersignature does not verify; `None` until
     /// they are looked for.
     doubtful: Option<VecDeque<EpochHead>>,
@@ -207,7 +212,7 @@ pub struct AnchorScheduler {
 impl AnchorScheduler {
     /// `started` is when the interval starts counting.
     pub fn new(store: LedgerStore, key: GateKey, anchorer: Anchorer, policy: AnchorPolicy, started: Instant) -> Self {
-        Self { store, key, anchorer, policy, last_seal: started, failed_at: HashMap::new(), witness_after: None, witness_failures: 0, doubtful: None }
+        Self { store, key, anchorer, policy, last_seal: started, failed_at: HashMap::new(), witness_after: None, witness_failures: 0, invalid: HashMap::new(), doubtful: None }
     }
 
     /// Seal if due, then anchor every epoch missing an anchor whose retry
@@ -304,7 +309,7 @@ impl AnchorScheduler {
     }
 
     /// Ask the witness about the epochs it has not answered for, oldest
-    /// first, stopping at the first failure. `now: None` ignores retry times.
+    /// first, stopping when it gives no answer. `now: None` ignores retry times.
     fn witness_pending(&mut self, now: Option<Instant>, events: &mut Vec<AnchorEvent>) -> Result<(), StoreError> {
         let Some(witness) = self.anchorer.witness.as_mut() else { return Ok(()) };
         let waiting = matches!((now, self.witness_after), (Some(now), Some(after)) if now < after);
@@ -322,9 +327,15 @@ impl AnchorScheduler {
             self.doubtful = Some(own.into_iter().filter(bad).map(|e| e.head).collect());
         }
         let doubtful = self.doubtful.get_or_insert_default();
-        let mut heads = if waiting { Vec::new() } else { self.store.unwitnessed_epochs(&signer, WITNESS_BATCH)? };
+        let invalid = &mut self.invalid;
+        let mut heads = Vec::new();
         if !waiting {
-            heads.extend(doubtful.iter().take(WITNESS_BATCH - heads.len()).cloned());
+            // Enough that invalid epochs cannot crowd out the others.
+            heads = self.store.unwitnessed_epochs(&signer, WITNESS_BATCH + invalid.len())?;
+            heads.extend(doubtful.iter().cloned());
+            heads.retain(|h| !matches!((now, invalid.get(&h.epoch)), (Some(now), Some((after, _))) if now < *after));
+            heads.sort_by_key(|h| invalid.contains_key(&h.epoch));
+            heads.truncate(WITNESS_BATCH);
         }
         let started = Instant::now();
         let mut pause = (heads.len() == WITNESS_BATCH).then_some(WITNESS_PAUSE);
@@ -349,8 +360,15 @@ impl AnchorScheduler {
                     self.anchorer.witness = None;
                     return Ok(());
                 }
+                WitnessReply::Invalid(error) => {
+                    let refused = invalid.get(&epoch).map_or(0, |(_, n)| *n);
+                    invalid.insert(epoch, (now.unwrap_or(started) + backoff(self.policy.retry, refused), refused + 1));
+                    events.push(AnchorEvent::WitnessFailed { epoch, first_seq, last_seq, error });
+                    self.witness_failures = 0;
+                    continue;
+                }
                 WitnessReply::Failed(error) => {
-                    pause = Some(self.policy.retry.saturating_mul(1 << self.witness_failures.min(16)).min(WITNESS_MAX_RETRY));
+                    pause = Some(backoff(self.policy.retry, self.witness_failures));
                     self.witness_failures += 1;
                     events.push(AnchorEvent::WitnessFailed { epoch, first_seq, last_seq, error });
                     break;
@@ -358,12 +376,18 @@ impl AnchorScheduler {
             }
             self.witness_failures = 0;
             doubtful.retain(|d| d.epoch != epoch);
+            invalid.remove(&epoch);
         }
         if !waiting {
             self.witness_after = pause.map(|p| now.unwrap_or(started) + p);
         }
         Ok(())
     }
+}
+
+/// `retry`, doubled for every failure before this one.
+fn backoff(retry: Duration, failures: u32) -> Duration {
+    retry.saturating_mul(1 << failures.min(16)).min(WITNESS_MAX_RETRY)
 }
 
 /// A countersignature is kept only if it is about `head` and, with `keys`,

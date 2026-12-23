@@ -94,6 +94,8 @@ trusted gate key`), as they should.
 - Rotate on a schedule (for example, monthly) and whenever someone who could
   read the key file leaves. Publish each public key with the dates it was in
   use.
+- With a ledger witness, rotate after the last epoch is witnessed: epochs of an
+  earlier key cannot be witnessed later ([ANCHORING.md](ANCHORING.md#a-witness)).
 - The argument-fingerprint key changes with the gate key, so the same call
   before and after a rotation has different `args_fingerprint` values.
 - Keep old private keys only as long as you need to answer "was this entry

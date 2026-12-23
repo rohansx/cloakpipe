@@ -65,6 +65,7 @@ fn ask(http: &reqwest::blocking::Client, url: &str, secret: &[u8], head: &EpochH
         // A conflict is on record for good, so only the witness saying so
         // counts, not a 409 from a proxy or about something else.
         409 if json().is_some_and(|v| v["error"] == CONFLICT) => Ok(WitnessReply::Conflict),
+        422 => Ok(WitnessReply::Invalid("the witness calls the epoch invalid (HTTP 422)".into())),
         status => Err(format!("HTTP {status}")),
     }
 }

@@ -178,7 +178,7 @@ fn a_witness_that_does_not_answer_changes_no_decision() {
         // Not the witness's refusal: retried, never recorded as one.
         (witness(409, "<h1>Conflict</h1>").0, "error=HTTP 409"),
         (witness(409, r#"{"error":"replayed"}"#).0, "error=HTTP 409"),
-        (witness(422, r#"{"error":"invalid_epoch"}"#).0, "error=HTTP 422"),
+        (witness(422, r#"{"error":"invalid_epoch"}"#).0, "error=the witness calls the epoch invalid (HTTP 422)"),
         (witness(404, "").0, "witness.unsupported"),
     ] {
         let dir = tempfile::tempdir().unwrap();
