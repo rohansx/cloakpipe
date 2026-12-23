@@ -136,10 +136,8 @@ pub fn black_hole() -> String {
     base
 }
 
-/// A local port nothing listens on.
+/// A local port nothing listens on. Port 1 is never handed out for port 0; a
+/// port freed here could be another test's receiver by the time it is used.
 pub fn closed_port() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    base
+    "http://127.0.0.1:1".into()
 }
