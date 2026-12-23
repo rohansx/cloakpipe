@@ -401,6 +401,9 @@ in shadow mode, including to a call that fails the gate and is forwarded
 anyway (its id is a verifying receipt's `operationId`, else the derived id):
 it is not a release rule.
 
+A session can also be refused as a whole: `session_invalid`,
+`budget_exceeded` and `loop_detected` ([SESSIONS.md](SESSIONS.md)).
+
 Other refusals: `request_id_in_use` and `operations_unavailable` (the store
 cannot be read or written; fail closed). `request_id_in_use` refuses a
 side-effecting call reusing the request id of any agent request still
@@ -588,7 +591,8 @@ and are still read. An entry is one flat JSON object:
 ```
 
 - `event`: `call` (a `tools/call`, or a message refused unread, with
-  `tool: null`), `replay`, `outcome` or `reconcile`.
+  `tool: null`), `replay`, `outcome` or `reconcile`; or `session.open`,
+  `session.update` or `session.close` ([SESSIONS.md](SESSIONS.md)).
 - `decision`: `allow`, `deny` or `require_approval`; `reason` is the denial
   code, or `ok`.
 - `policy_version` is the manifest digest; `policy_digest` is the sha256 of
@@ -602,6 +606,9 @@ and are still read. An entry is one flat JSON object:
 - `tools_lock`: the digest of the tools lock the gate ran with
   (`--tools-lock`). It is present only then, so an entry without it hashes
   exactly as entries written before this member existed.
+- `session`: the session, for a gate that has them ([SESSIONS.md](SESSIONS.md)):
+  its `id`, and on a `session.*` event what it was opened with. Absent
+  otherwise, like `tools_lock`.
 - `entry_hash` is SHA-256 of `cloakpipe.decision.v1`, a newline, and the
   entry without `entry_hash` and `sig` as JSON with sorted keys and no
   whitespace. `prev_hash` chains it to the previous entry (64 zeros for

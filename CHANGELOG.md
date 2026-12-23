@@ -17,6 +17,20 @@ puts Claude Code's built-in tools under the same contract, policy and ledger.
 
 ### Added
 
+- Sessions: one gate can serve several tasks. `mcp-proxy --admin-listen ADDR
+  --admin-key-file FILE` serves an admin API (`/admin/v1/sessions`) that opens,
+  changes and closes sessions; agents present a session's token in
+  `CloakPipe-Session` over HTTP or `/decide`, and a stdio gate takes it from
+  `CLOAKPIPE_SESSION`. A gate with sessions refuses a call without a live one
+  as `session_invalid` ([docs/SESSIONS.md](docs/SESSIONS.md)).
+- Budgets and a loop breaker, per session: `loop.max_steps`,
+  `loop.max_repeats`, `loop.repeat_window` and a tool's `max_calls` in the
+  manifest, and `limits.max_steps` on a session. A session that reaches a limit
+  is stopped (`budget_exceeded`, `loop_detected`). A manifest without them
+  keeps its digest ([docs/MANIFEST.md](docs/MANIFEST.md#limits)).
+- Decision ledger: an optional `session` member, and `session.open`,
+  `session.update` and `session.close` events. Entries of a gate without
+  sessions are unchanged, and existing verifiers accept the new ones.
 - `mcp-proxy --listen ADDR --decide`: decisions for an agent framework that
   runs its own tools, with no MCP server behind the gate. `POST /decide`
   answers allow, deny, approve or replay on the same path as a `tools/call`;
@@ -62,6 +76,7 @@ puts Claude Code's built-in tools under the same contract, policy and ledger.
 
 ### Changed
 
+- The state database (`--state-db`) is created readable by its owner only.
 - The gate's decision logic is its own crate, `cloakpipe-gate`: `gate`,
   `broker`, `operations` and `events` moved out of `cloakpipe-mcp`, which
   re-exports them at their old paths. Decisions, the ledger and the CLI are
@@ -71,6 +86,9 @@ puts Claude Code's built-in tools under the same contract, policy and ledger.
 
 ### Fixed
 
+- A side-effecting call that a lost process left in flight is recorded as
+  `unknown` under the task that started it, not under the task of the process
+  that found it.
 - `examples/support-agent/prove/claude-code.agent.yaml`: the prompt was read
   as another `--allowedTools` value, so every Claude Code run failed. It now
   follows `--`. The example also turns off Claude Code's built-in tools

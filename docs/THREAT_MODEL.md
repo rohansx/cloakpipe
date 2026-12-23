@@ -25,7 +25,7 @@ planned, it says so.
 |---|---|---|
 | The model and the agent loop | nothing | choose tools, arguments, operation ids or task ids |
 | Content the agent reads (tickets, web pages, tool results) | nothing | anything; this is where prompt injection comes from |
-| The orchestrator | write a correct task context (`--task-context`) | (the gate cannot check it) |
+| The orchestrator | write a correct task context (`--task-context`, or a session it opens with the admin key) | (the gate cannot check it) |
 | The manifest and policy authors | say what is allowed | (the gate enforces what they wrote, mistakes included) |
 | Approvers | hold their keys and approve deliberately | approve anything outside the contract and policy (approval never widens them) |
 | An approval broker (`--approvals-url`, optional) | route requests and sign receipts with the approver keys it holds | see the arguments the manifest does not `show`, approve outside the contract and policy, write anything into the approvals directory that does not verify |
@@ -53,6 +53,21 @@ argument's path, never its value, so probing it leaks nothing.
 **Cross-task and cross-tenant calls.** `one_of_context` binds an
 argument to the task the orchestrator assigned; a well-formed id of another
 customer is `scope_mismatch`.
+
+**An agent choosing its own task.** With sessions
+([SESSIONS.md](SESSIONS.md)) an agent holds a listen token and a session
+token. Neither works on the admin API, a listener of its own with its own key,
+so an agent cannot open, change or close a session or raise its budget. It
+cannot drop its session either: without a live session's token every call is
+refused (`session_invalid`), and there is no default task to fall back to.
+Tokens are 256 random bits, stored as a SHA-256, compared by hash, and never
+logged, recorded or passed to the tool server.
+
+**Runaway agents.** `loop` and `max_calls` in the manifest bound what a
+session may do (`budget_exceeded`, `loop_detected`). Checking and counting are
+one transaction, so parallel calls and several gates cannot overrun a budget.
+Sessions opened under another share its budget. Limits are opt-in, and an
+implicit session's count is lost when its gate restarts.
 
 **Approval abuse.** A receipt is bound to the call's fingerprint (the
 manifest digest, the tool and every argument), to the task id, and to a
@@ -115,6 +130,13 @@ pinned was honest, and it does not touch results.
 orchestrator puts the attacker's address in the task context, the gate
 allows it.
 
+**A stolen session token.** It is a bearer token: whoever has it, and the
+listen token if one is set, acts as that session until it is closed or
+expires. The listeners do not speak TLS. Processes of the gate's user can read
+the environment of a stdio gate (`CLOAKPIPE_SESSION`), the admin key file and
+the state database, which holds open sessions' task contexts in the clear. A
+session's `principal` is a label that nothing authenticates.
+
 **A compromised gate host.** Root on the gate's machine can stop the gate,
 edit its manifest, read its keys and sign new entries. Anchoring limits the
 damage to history after the last anchored epoch; entries in that
@@ -131,7 +153,9 @@ gate, or that a gate run with `--no-ledger` never happened.
 trying a manifest, not for protection.
 
 **Denial of service.** An agent that loops on refused calls fills the
-ledger; there is no budget or loop detection yet (planned).
+ledger: budgets and the loop breaker count forwarded calls, and a stopped
+session's refusals are still recorded. Stopping the agent process is the
+orchestrator's job.
 
 **Verification limits.** Offline verification does not check certificate
 revocation (CRL/OCSP) for TSA certificates, or Rekor log consistency between

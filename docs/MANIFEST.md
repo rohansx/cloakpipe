@@ -107,6 +107,7 @@ call() { printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name"
 | `release` | yes | The agent release's name. It is the Cedar `principal` (`Release::"<release>"`), it keys the persistent call counters, and it goes into operation ids derived from `idempotency_key`. |
 | `version` | yes | A string or a number. Quote it when YAML would read it as a number you did not mean (`"1.10"`). |
 | `policy` | no | A path to a Cedar policy file, relative to the manifest's directory. See [POLICY.md](POLICY.md). |
+| `loop` | no | What one session may do before it is stopped. See [Limits](#limits). |
 | `tools` | no | A map from tool name (exactly as in `tools/call`) to its rules. A manifest with no tools refuses every call. |
 
 Unknown keys are errors, at every level.
@@ -120,8 +121,26 @@ Unknown keys are errors, at every level.
 | `effect` | `read`, `write` or `irreversible`. `write` and `irreversible` are side effects; `side_effect: true` means `write`. Setting both keys so that they disagree is an error. |
 | `idempotency_key` | Side-effecting tools only. A template that names the operation, so that a retry is recognised as the same operation. |
 | `approval` | The call needs a signed approval receipt for its exact arguments. |
+| `max_calls` | The most calls to this tool one session may make. See [Limits](#limits). |
 
 A tool that is not declared is refused as `undeclared_tool`.
+
+## Limits
+
+All optional. A session is the task the gate was started with, or one opened
+through the admin API ([SESSIONS.md](SESSIONS.md#limits)). Only forwarded calls
+count, and a session that reaches a limit is stopped.
+
+| Key | Meaning | Refused as |
+|---|---|---|
+| `loop.max_steps` | The most calls a session may make in all. | `budget_exceeded` |
+| `loop.max_repeats` | The most times it may make the same call (tool and arguments) within `loop.repeat_window`. | `loop_detected` |
+| `loop.repeat_window` | A duration such as `5m`. Default `10m`. Only with `max_repeats`. | |
+| `max_calls`, under a tool | The most calls to that tool. | `budget_exceeded` |
+
+Each number is at least 1, and `loop` sets `max_steps` or `max_repeats`. A
+manifest without limits has the digest it always had. Gates before this
+feature refuse to load one with them, as they do any unknown key.
 
 ## Argument constraints
 
