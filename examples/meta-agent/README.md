@@ -88,8 +88,9 @@ then plays that take back exactly.
 
 ## With CloakPipe Cloud (approvals on the dashboard)
 
-CloakPipe Cloud is not available yet, and the `cloakpipe-cloud` program
-below is not public. Everything above runs without it.
+CloakPipe Cloud is in preview at [app.cloakpipe.co](https://app.cloakpipe.co).
+The commands below run it locally with the `cloakpipe-cloud` program, which is
+not public. Everything above runs without it.
 
 The gate can report its events to CloakPipe Cloud (the attention plane:
 issues, alerts) and file held calls there, where a person approves them on

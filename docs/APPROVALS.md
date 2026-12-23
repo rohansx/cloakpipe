@@ -7,8 +7,8 @@ directory ([MANIFEST.md](MANIFEST.md#approval),
 receipts by hand with `cloakpipe approve`, or let an **approval broker**
 route the request to a human and hand the receipt back. The protocol below
 is open: any service that implements it works, and the gate trusts it no
-further than the approver keys you pin. Today that is a broker you run
-yourself: CloakPipe Cloud, a hosted one, is coming and not available yet.
+further than the approver keys you pin. Run your own, or use CloakPipe Cloud,
+a hosted broker in preview at [app.cloakpipe.co](https://app.cloakpipe.co).
 
 ```
  agent ──tools/call──> gate ──refused: approval_required──> agent (retries later)
