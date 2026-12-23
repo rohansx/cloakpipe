@@ -7,15 +7,18 @@
 //! flat JSON object:
 //!
 //! ```json
-//! { "type": "cloakpipe.witness/v1", "ledger_key_id": "ed25519:...", "epoch": 12,
+//! { "type": "cloakpipe.witness/v1", "ledger_key_id": "ed25519:...",
+//!   "ledger_public_key": "<64 hex>", "epoch": 12,
 //!   "epoch_digest": "sha256:<epoch_hash>", "prev_epoch_digest": "sha256:<prev_epoch>",
 //!   "entries": 512, "witnessed_at": "RFC 3339" }
 //! ```
 //!
-//! `prev_epoch_digest` is null for epoch 0 only. The keyid in the envelope is
+//! `ledger_public_key` is the whole key the epoch is signed by: its id is too
+//! short to stand for it. `prev_epoch_digest` is null for epoch 0 only. The keyid in the envelope is
 //! a hint and is not relied on: a signature counts when it verifies under a
 //! key the auditor supplied.
 
+use crate::decisions::keyid;
 use crate::time::parse_rfc3339_secs;
 use base64::prelude::*;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -25,8 +28,9 @@ use serde_json::{json, Map, Value};
 pub const WITNESS_KIND: &str = "cloakpipe.witness/v1";
 
 /// What a witness is asked to sign about the epoch head `head`
-/// (`cloakpipe.epoch/v1`). `None` when a member is missing.
-pub fn claims(head: &Value) -> Option<Map<String, Value>> {
+/// (`cloakpipe.epoch/v1`), signed by `ledger_key`. `None` when a member is
+/// missing or the head names another signer.
+pub fn claims(head: &Value, ledger_key: &[u8; 32]) -> Option<Map<String, Value>> {
     let epoch = head["epoch"].as_u64()?;
     let entries = head["last_seq"].as_u64()?.checked_sub(head["first_seq"].as_u64()?)?.checked_add(1)?;
     let digest = |k: &str| Some(format!("sha256:{}", head[k].as_str()?));
@@ -34,8 +38,10 @@ pub fn claims(head: &Value) -> Option<Map<String, Value>> {
         0 => Value::Null,
         _ => Value::String(digest("prev_epoch")?),
     };
+    let signer = head["signer"].as_str().filter(|s| *s == keyid(ledger_key))?;
     let claims = json!({
-        "ledger_key_id": head["signer"].as_str()?,
+        "ledger_key_id": signer,
+        "ledger_public_key": hex::encode(ledger_key),
         "epoch": epoch,
         "epoch_digest": digest("epoch_hash")?,
         "prev_epoch_digest": prev,
@@ -44,14 +50,14 @@ pub fn claims(head: &Value) -> Option<Map<String, Value>> {
     claims.as_object().cloned()
 }
 
-/// Whether `envelope` is a countersignature of `head`, its signature left
-/// unchecked: the time it was witnessed (unix seconds).
-pub fn check_statement(envelope: &Value, head: &Value) -> Result<i64, String> {
+/// Whether `envelope` is a countersignature of `head`, which `ledger_key`
+/// signed; the countersignature's own signature is left unchecked. Returns the time it was witnessed (unix seconds).
+pub fn check_statement(envelope: &Value, head: &Value, ledger_key: &[u8; 32]) -> Result<i64, String> {
     let statement: Value = serde_json::from_slice(&payload(envelope)?).map_err(|_| "the payload is not JSON")?;
     if statement["type"] != WITNESS_KIND {
         return Err(format!("the payload is not a {WITNESS_KIND}"));
     }
-    for (name, expected) in claims(head).ok_or("the epoch head is incomplete")? {
+    for (name, expected) in claims(head, ledger_key).ok_or("the epoch head is incomplete or of another key")? {
         // An absent member is not the same as a null one.
         if statement.get(&name) != Some(&expected) {
             return Err(format!("{name} is not this epoch's"));
@@ -61,8 +67,8 @@ pub fn check_statement(envelope: &Value, head: &Value) -> Result<i64, String> {
 }
 
 /// [`check_statement`], and signed by one of `keys`.
-pub fn verify(envelope: &Value, head: &Value, keys: &[[u8; 32]]) -> Result<i64, String> {
-    let at = check_statement(envelope, head)?;
+pub fn verify(envelope: &Value, head: &Value, ledger_key: &[u8; 32], keys: &[[u8; 32]]) -> Result<i64, String> {
+    let at = check_statement(envelope, head, ledger_key)?;
     let payload = payload(envelope)?;
     let payload_type = envelope["payloadType"].as_str().ok_or("no payloadType")?;
     let mut message = format!("DSSEv1 {} {payload_type} {} ", payload_type.len(), payload.len()).into_bytes();

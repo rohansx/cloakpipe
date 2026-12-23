@@ -142,7 +142,7 @@ pub struct AnchoringArgs {
     #[arg(long = "no-rekor")]
     pub no_rekor: bool,
     /// Have a witness countersign every epoch: POST <URL>/witness, signed
-    /// with --webhook-secret-file, digests and counts only. URL is this
+    /// with --webhook-secret-file, the signed epoch head only. URL is this
     /// gate's address, e.g. https://<api>/v1/gates/<gate id>. Alone, it seals
     /// an epoch every 10 minutes and uses no TSA or Rekor. A witness that is
     /// down never delays or changes a decision.

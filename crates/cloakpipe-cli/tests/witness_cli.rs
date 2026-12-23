@@ -55,6 +55,7 @@ fn answer(mut stream: std::net::TcpStream, status: u16, refusal: &str, log: &See
 
 fn countersign(body: &[u8]) -> String {
     let mut statement: Value = serde_json::from_slice(body).unwrap();
+    statement.as_object_mut().unwrap().remove("head");
     statement["type"] = "cloakpipe.witness/v1".into();
     statement["witnessed_at"] = chrono::Utc::now().to_rfc3339().into();
     serde_json::to_string(&cloakpipe_receipt::dsse::sign(&statement, &SigningKey::from_bytes(&WITNESS), "ed25519:hint")).unwrap()
@@ -117,11 +118,19 @@ fn epochs_are_countersigned_exported_and_verified() {
     let request: Value = serde_json::from_slice(&body).unwrap();
     let mut members: Vec<&str> = request.as_object().unwrap().keys().map(String::as_str).collect();
     members.sort();
-    assert_eq!(members, ["entries", "epoch", "epoch_digest", "ledger_key_id", "prev_epoch_digest", "type"]);
+    assert_eq!(members, ["entries", "epoch", "epoch_digest", "head", "ledger_key_id", "ledger_public_key", "prev_epoch_digest", "type"]);
     assert_eq!(request["type"], "cloakpipe.witness-request/v1");
     assert_eq!((&request["epoch"], &request["prev_epoch_digest"]), (&json!(0), &Value::Null));
 
+    // The whole signed head, and the key that signed it: proof that whoever
+    // asks holds the ledger key.
+    let gate: Value = serde_json::from_slice(&std::fs::read(d.join("home/gate.key")).unwrap()).unwrap();
+    assert_eq!(request["ledger_public_key"], gate["publicKey"]);
     export(d);
+    let pack = cloakpipe_verify::ustar::read(&std::fs::read(d.join("pack.tar")).unwrap()).unwrap();
+    let epoch = pack.iter().find(|f| f.name == "anchors/epoch-00000000.json").unwrap();
+    assert_eq!(request["head"], serde_json::from_slice::<Value>(&epoch.data).unwrap()["epoch"]);
+
     let public = hex::encode(SigningKey::from_bytes(&WITNESS).verifying_key().to_bytes());
     std::fs::write(d.join("witness.json"), json!({ "keys": [{ "key_id": "k", "public_key": public, "status": "active" }] }).to_string()).unwrap();
     let (code, out, err) = run(d, &["verify", "pack.tar", "--witness-key", "witness.json", "--require-witness"], "");
@@ -169,6 +178,7 @@ fn a_witness_that_does_not_answer_changes_no_decision() {
         // Not the witness's refusal: retried, never recorded as one.
         (witness(409, "<h1>Conflict</h1>").0, "error=HTTP 409"),
         (witness(409, r#"{"error":"replayed"}"#).0, "error=HTTP 409"),
+        (witness(422, r#"{"error":"invalid_epoch"}"#).0, "error=HTTP 422"),
         (witness(404, "").0, "witness.unsupported"),
     ] {
         let dir = tempfile::tempdir().unwrap();

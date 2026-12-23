@@ -1,8 +1,9 @@
 //! The gate's side of the ledger witness (`mcp-proxy --witness`,
 //! docs/ANCHORING.md): asks another party to countersign one sealed epoch.
 //! The request is signed as webhooks and approval requests are
-//! ([`crate::events::webhook::sign`]), under the same secret, and carries
-//! digests and counts only.
+//! ([`crate::events::webhook::sign`]), under the same secret. It carries the
+//! signed epoch head and the ledger's public key: digests, counts, a time and
+//! signatures, nothing about any call.
 //!
 //! One attempt per call; the ledger's anchoring thread decides when to ask
 //! again ([`cloakpipe_ledger::anchoring`]).
@@ -26,7 +27,7 @@ const MAX_REPLY: u64 = 64 << 10;
 pub fn http_witness(url: String, secret: Vec<u8>) -> Witness {
     // Built on first use, on the thread that asks (never an async runtime's).
     let mut http = None;
-    Box::new(move |head| {
+    Box::new(move |head, ledger_key| {
         if http.is_none() {
             // A redirect would hand the request and its signature to another
             // address: it is a failure like any other.
@@ -34,14 +35,16 @@ pub fn http_witness(url: String, secret: Vec<u8>) -> Witness {
             http = builder.user_agent(concat!("cloakpipe/", env!("CARGO_PKG_VERSION"))).build().ok();
         }
         match &http {
-            Some(http) => ask(http, &url, &secret, head).unwrap_or_else(WitnessReply::Failed),
+            Some(http) => ask(http, &url, &secret, head, ledger_key).unwrap_or_else(WitnessReply::Failed),
             None => WitnessReply::Failed("no HTTP client".into()),
         }
     })
 }
 
-fn ask(http: &reqwest::blocking::Client, url: &str, secret: &[u8], head: &EpochHead) -> Result<WitnessReply, String> {
-    let mut request = head.witness_claims().ok_or("the epoch head is incomplete")?;
+fn ask(http: &reqwest::blocking::Client, url: &str, secret: &[u8], head: &EpochHead, ledger_key: &[u8; 32]) -> Result<WitnessReply, String> {
+    let mut request = head.witness_claims(ledger_key).ok_or("the epoch head is incomplete or of another key")?;
+    // The signed head shows that whoever asks holds the ledger key.
+    request.insert("head".into(), serde_json::to_value(head).map_err(|e| e.to_string())?);
     request.insert("type".into(), Value::String(WITNESS_REQUEST.into()));
     let body = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
     let reply = http

@@ -323,7 +323,7 @@ fn witness_public() -> [u8; 32] {
 /// What a witness holding `seed` signs about `head`, after `edit`.
 fn countersign(head: &Value, seed: [u8; 32], edit: impl Fn(&mut Value)) -> Value {
     use base64::prelude::*;
-    let mut statement = Value::Object(cloakpipe_verify::witness::claims(head).unwrap());
+    let mut statement = Value::Object(cloakpipe_verify::witness::claims(head, &GateKey::from_seed(SEED).public_key()).unwrap());
     statement["type"] = "cloakpipe.witness/v1".into();
     statement["witnessed_at"] = chrono::Utc::now().to_rfc3339().into();
     edit(&mut statement);
@@ -394,6 +394,11 @@ fn a_countersignature_must_be_the_witness_own_and_of_this_epoch() {
     });
     check("entries is not this epoch's", WITNESS, &|s| s["entries"] = 1.into());
     check("ledger_key_id is not this epoch's", WITNESS, &|s| s["ledger_key_id"] = "ed25519:0".into());
+    // The right key id, but another key; and no key at all.
+    check("ledger_public_key is not this epoch's", WITNESS, &|s| s["ledger_public_key"] = "11".repeat(32).into());
+    check("ledger_public_key is not this epoch's", WITNESS, &|s| {
+        s.as_object_mut().unwrap().remove("ledger_public_key");
+    });
     check("not a cloakpipe.witness/v1", WITNESS, &|s| s["type"] = "other".into());
     check("after its countersignature (witness at 2020-01-01", WITNESS, &|s| s["witnessed_at"] = "2020-01-01T00:00:00Z".into());
     // Not an envelope at all.

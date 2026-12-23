@@ -42,9 +42,9 @@ pub enum WitnessReply {
     Failed(String),
 }
 
-/// Asks a witness about one epoch. Called on the scheduler's thread, so it
+/// Asks a witness about one epoch, given the ledger's public key. Called on the scheduler's thread, so it
 /// may block, for a bounded time.
-pub type Witness = Box<dyn FnMut(&EpochHead) -> WitnessReply + Send>;
+pub type Witness = Box<dyn FnMut(&EpochHead, &[u8; 32]) -> WitnessReply + Send>;
 
 /// The longest wait before a failing witness is asked again.
 pub const WITNESS_MAX_RETRY: Duration = Duration::from_secs(3600);
@@ -146,6 +146,9 @@ pub enum AnchorEvent {
     WitnessConflict { epoch: u64, first_seq: u64, last_seq: u64 },
     /// The witness does not support witnessing.
     WitnessUnsupported,
+    /// Epochs signed by an earlier gate key are not sent: a request carries
+    /// the public key, and the ledger only has that key's id.
+    WitnessSkipped { epochs: usize },
 }
 
 impl fmt::Display for AnchorEvent {
@@ -176,6 +179,9 @@ impl fmt::Display for AnchorEvent {
             }
             AnchorEvent::WitnessUnsupported => {
                 write!(f, "witness.unsupported: the server does not witness ledgers (HTTP 404); not asked again in this run")
+            }
+            AnchorEvent::WitnessSkipped { epochs } => {
+                write!(f, "witness.skipped epochs={epochs}: signed by an earlier gate key, so the witness cannot be asked about them")
             }
         }
     }
@@ -303,13 +309,20 @@ impl AnchorScheduler {
         let Some(witness) = self.anchorer.witness.as_mut() else { return Ok(()) };
         let waiting = matches!((now, self.witness_after), (Some(now), Some(after)) if now < after);
         let keys = &self.anchorer.witness_keys;
+        let (ledger_key, signer) = (self.key.public_key(), self.key.keyid());
         if self.doubtful.is_none() {
-            let stored = if keys.is_empty() { Vec::new() } else { self.store.epochs()? };
-            let bad = |e: &StoredEpoch| e.witness_conflict.is_none() && e.witness.as_ref().is_some_and(|w| check(w, &e.head, keys).is_err());
-            self.doubtful = Some(stored.into_iter().filter(bad).map(|e| e.head).collect());
+            let (own, earlier): (Vec<_>, Vec<_>) = self.store.epochs()?.into_iter().partition(|e| e.head.signer == signer);
+            let skipped = earlier.iter().filter(|e| e.witness.is_none() && e.witness_conflict.is_none()).count();
+            if skipped > 0 {
+                events.push(AnchorEvent::WitnessSkipped { epochs: skipped });
+            }
+            let bad = |e: &StoredEpoch| {
+                e.witness_conflict.is_none() && e.witness.as_ref().is_some_and(|w| check(w, &e.head, &ledger_key, keys).is_err())
+            };
+            self.doubtful = Some(own.into_iter().filter(bad).map(|e| e.head).collect());
         }
         let doubtful = self.doubtful.get_or_insert_default();
-        let mut heads = if waiting { Vec::new() } else { self.store.unwitnessed_epochs(WITNESS_BATCH)? };
+        let mut heads = if waiting { Vec::new() } else { self.store.unwitnessed_epochs(&signer, WITNESS_BATCH)? };
         if !waiting {
             heads.extend(doubtful.iter().take(WITNESS_BATCH - heads.len()).cloned());
         }
@@ -321,7 +334,7 @@ impl AnchorScheduler {
                 break;
             }
             let (epoch, first_seq, last_seq) = (h.epoch, h.first_seq, h.last_seq);
-            match checked(witness(&h), &h, keys) {
+            match checked(witness(&h, &ledger_key), &h, &ledger_key, keys) {
                 WitnessReply::Signed(envelope) => {
                     self.store.set_epoch_witness(epoch, Ok(&envelope))?;
                     events.push(AnchorEvent::Witnessed { epoch, first_seq, last_seq });
@@ -355,20 +368,20 @@ impl AnchorScheduler {
 
 /// A countersignature is kept only if it is about `head` and, with `keys`,
 /// signed by one of them.
-fn checked(reply: WitnessReply, head: &EpochHead, keys: &[[u8; 32]]) -> WitnessReply {
+fn checked(reply: WitnessReply, head: &EpochHead, ledger_key: &[u8; 32], keys: &[[u8; 32]]) -> WitnessReply {
     let WitnessReply::Signed(envelope) = reply else { return reply };
-    match check(&envelope, head, keys) {
+    match check(&envelope, head, ledger_key, keys) {
         Ok(_) => WitnessReply::Signed(envelope),
         Err(e) => WitnessReply::Failed(format!("the reply does not countersign this epoch: {e}")),
     }
 }
 
-fn check(envelope: &serde_json::Value, head: &EpochHead, keys: &[[u8; 32]]) -> Result<i64, String> {
+fn check(envelope: &serde_json::Value, head: &EpochHead, ledger_key: &[u8; 32], keys: &[[u8; 32]]) -> Result<i64, String> {
     let head = serde_json::to_value(head).expect("an epoch serializes");
     if keys.is_empty() {
-        cloakpipe_verify::witness::check_statement(envelope, &head)
+        cloakpipe_verify::witness::check_statement(envelope, &head, ledger_key)
     } else {
-        cloakpipe_verify::witness::verify(envelope, &head, keys)
+        cloakpipe_verify::witness::verify(envelope, &head, ledger_key, keys)
     }
 }
 

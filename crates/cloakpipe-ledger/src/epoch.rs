@@ -66,9 +66,10 @@ impl EpochHead {
     }
 
     /// What a witness countersigns about this epoch (`cloakpipe.witness/v1`,
-    /// see [`cloakpipe_verify::witness`]). `None` for an inconsistent head.
-    pub fn witness_claims(&self) -> Option<serde_json::Map<String, Value>> {
-        cloakpipe_verify::witness::claims(&serde_json::to_value(self).ok()?)
+    /// see [`cloakpipe_verify::witness`]). `None` for an inconsistent head, or
+    /// when `ledger_key` is not its signer's.
+    pub fn witness_claims(&self, ledger_key: &[u8; 32]) -> Option<serde_json::Map<String, Value>> {
+        cloakpipe_verify::witness::claims(&serde_json::to_value(self).ok()?, ledger_key)
     }
 
     /// How receipts name this epoch: `epoch-<n>`.

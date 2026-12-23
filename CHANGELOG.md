@@ -33,7 +33,7 @@ may contain breaking changes; these are marked **Breaking**.
   nothing is sent without it ([docs/DISCOVER.md](docs/DISCOVER.md)).
 - Ledger witness: `mcp-proxy --witness URL` has another party countersign each
   epoch of the decision ledger, so a rewritten ledger is noticed. It gets
-  digests and counts only, and never delays a decision. A witness that holds a
+  signed epoch heads only, and never delays a decision. A witness that holds a
   different history is reported as `witness.conflict`, recorded and exported.
   `cloakpipe verify --witness-key FILE [--require-witness]` checks the
   countersignatures, separately from the anchors: `--require-anchors` still

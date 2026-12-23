@@ -86,9 +86,14 @@ cloakpipe mcp-proxy --manifest release.yaml --upstream "…" \
 
 - The gate posts each sealed epoch to `<URL>/witness`, signed like its
   webhooks ([EVENTS.md](EVENTS.md)) with the same secret. The request
-  (`cloakpipe.witness-request/v1`) holds the epoch number, its digest, the
-  previous epoch's digest, the number of entries and the ledger key id. No
+  (`cloakpipe.witness-request/v1`) holds the signed epoch head as exported, the
+  gate's public key, and the epoch's number, digests and number of entries. The
+  head's signature shows the witness that the sender holds the ledger key. No
   tool, argument or decision is sent.
+- Epochs signed by an earlier gate key are not sent: the ledger does not have
+  that key's public part. The gate logs `witness.skipped` once, and they stay
+  without a countersignature. Before replacing a gate key, stop the gate and
+  check that the last epoch was witnessed (`witness.ok`).
 - `--witness` alone seals an epoch every 10 minutes and on exit, and uses no
   TSA or Rekor. With `--anchor-every` or `--anchor-interval` the epochs are
   anchored too, as above. Epochs sealed before the flag was set are sent as
@@ -124,7 +129,7 @@ cloakpipe verify audit-pack.tar --key <gate public key> --witness-key witness.js
 
 `--witness-key` takes that list or a `release keygen` key file, and can be
 repeated. A countersignature that does not verify, or is about something
-else, fails. An epoch without one is listed, and fails with
+else or another ledger key, fails. An epoch without one is listed, and fails with
 `--require-witness`. So do entries after the last epoch, listed as
 `unanchored`: they are not witnessed yet, and could have been rewritten. Stop
 the gate, or wait for the next epoch, before such an export. A pack cannot
@@ -141,7 +146,8 @@ In the pack, `anchors/epoch-<n>.json` gains `witness`, a DSSE envelope, and
 when there are any. The envelope's payload is:
 
 ```json
-{ "type": "cloakpipe.witness/v1", "ledger_key_id": "ed25519:<16 hex>", "epoch": 12,
+{ "type": "cloakpipe.witness/v1", "ledger_key_id": "ed25519:<16 hex>",
+  "ledger_public_key": "<64 hex, the gate's public key>", "epoch": 12,
   "epoch_digest": "sha256:<epoch_hash>", "prev_epoch_digest": "sha256:<prev_epoch>, null for epoch 0",
   "entries": 512, "witnessed_at": "<RFC 3339>" }
 ```

@@ -36,7 +36,7 @@
 //!   anchor's time (plus the allowed clock skew).
 //! - **witness**, with [`PackTrust::witness_keys`]: each countersignature
 //!   ([`crate::witness`]) verifies under one of the keys and states this
-//!   epoch's number, digests, entry count and signer; the times are held
+//!   epoch's number, digests, entry count and the public key it is signed by; the times are held
 //!   against it as against an anchor. It is not an anchor: an epoch with a
 //!   valid one and no anchor is listed as such, and fails with
 //!   [`PackTrust::require_anchors`]. A refusal by the
@@ -598,7 +598,7 @@ fn check_anchors(
     let subject: [u8; 32] = Sha256::digest(&artifact).into();
     let id = format!("epoch-{n}");
     let anchors = body.get("anchors").and_then(Value::as_array).cloned().unwrap_or_default();
-    let witnessed = check_witness(n, body, head, by_seq, trust, r);
+    let witnessed = check_witness(n, body, head, keys, by_seq, trust, r);
     let mut verified = 0usize;
     for a in &anchors {
         let kind = a.get("kind").and_then(Value::as_str).unwrap_or_default();
@@ -677,7 +677,15 @@ fn check_conflicts(recorded: &Value, failures: &mut Vec<String>) {
 
 /// Whether the epoch carries a countersignature that verifies under a
 /// supplied witness key. Everything else about it goes in the report.
-fn check_witness(n: u64, body: &Value, head: &Head, by_seq: &BTreeMap<u64, &Value>, trust: &PackTrust, r: &mut PackReport) -> bool {
+fn check_witness(
+    n: u64,
+    body: &Value,
+    head: &Head,
+    keys: &BTreeMap<String, VerifyingKey>,
+    by_seq: &BTreeMap<u64, &Value>,
+    trust: &PackTrust,
+    r: &mut PackReport,
+) -> bool {
     let envelope = body.get("witness").filter(|v| !v.is_null());
     r.witness_total += usize::from(envelope.is_some());
     let Some(unwitnessed) = r.unwitnessed.as_mut() else { return false };
@@ -685,7 +693,9 @@ fn check_witness(n: u64, body: &Value, head: &Head, by_seq: &BTreeMap<u64, &Valu
         unwitnessed.push(n);
         return false;
     };
-    match crate::witness::verify(envelope, &body["epoch"], &trust.witness_keys) {
+    // The key the epoch's own signature was checked with.
+    let Some(ledger_key) = keys.get(&head.signer).map(VerifyingKey::to_bytes) else { return false };
+    match crate::witness::verify(envelope, &body["epoch"], &ledger_key, &trust.witness_keys) {
         Ok(at) => {
             r.witnessed += 1;
             check_times(n, head, (at, "witness"), by_seq, trust.clock_skew_secs, &mut r.failures);

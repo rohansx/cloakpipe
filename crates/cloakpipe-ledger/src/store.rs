@@ -342,13 +342,15 @@ impl LedgerStore {
         Ok(out)
     }
 
-    /// The first `limit` epochs the witness has neither countersigned nor
-    /// refused, in order.
-    pub fn unwitnessed_epochs(&self, limit: usize) -> Result<Vec<EpochHead>, StoreError> {
+    /// The first `limit` epochs signed by `signer` that the witness has
+    /// neither countersigned nor refused, in order.
+    pub fn unwitnessed_epochs(&self, signer: &str, limit: usize) -> Result<Vec<EpochHead>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT epoch, epoch_json FROM epochs WHERE epoch NOT IN (SELECT epoch FROM epoch_witness) ORDER BY epoch ASC LIMIT ?1",
+            "SELECT epoch, epoch_json FROM epochs
+             WHERE epoch NOT IN (SELECT epoch FROM epoch_witness) AND json_extract(epoch_json, '$.signer') = ?1
+             ORDER BY epoch ASC LIMIT ?2",
         )?;
-        let rows = stmt.query_map([limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map(params![signer, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         rows.map(|row| {
             let (n, head) = row?;
             serde_json::from_str(&head).map_err(|e| StoreError::CorruptEpoch(n as u64, e.to_string()))

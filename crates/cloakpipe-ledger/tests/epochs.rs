@@ -281,7 +281,7 @@ fn the_background_loop_hands_every_anchor_event_to_its_hook() {
 /// An unsigned envelope over `head`'s claims: the scheduler checks what it
 /// says, the auditor who signed it.
 fn envelope(head: &EpochHead) -> serde_json::Value {
-    let mut statement = head.witness_claims().unwrap();
+    let mut statement = head.witness_claims(&key().public_key()).unwrap();
     statement.insert("type".into(), "cloakpipe.witness/v1".into());
     statement.insert("witnessed_at".into(), "2026-12-23T00:00:00Z".into());
     let payload = serde_json::to_vec(&statement).unwrap();
@@ -295,7 +295,7 @@ type Script = std::sync::Arc<std::sync::Mutex<Vec<WitnessReply>>>;
 fn witnessed(dir: &tempfile::TempDir, replies: Vec<WitnessReply>) -> (AnchorScheduler, std::sync::Arc<std::sync::Mutex<Vec<u64>>>) {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let (log, script): (_, Script) = (asked.clone(), std::sync::Arc::new(std::sync::Mutex::new(replies)));
-    let anchorer = Anchorer::new(None, None).with_witness(Box::new(move |head| {
+    let anchorer = Anchorer::new(None, None).with_witness(Box::new(move |head, _| {
         log.lock().unwrap().push(head.epoch);
         let mut script = script.lock().unwrap();
         if script.is_empty() { WitnessReply::Signed(envelope(head)) } else { script.remove(0) }
@@ -319,11 +319,11 @@ fn each_epoch_is_countersigned_once_and_kept() {
     assert_eq!(*asked.lock().unwrap(), [0, 1]);
     let epochs = s.epochs().unwrap();
     assert_eq!(epochs[1].witness, Some(envelope(&epochs[1].head)));
-    let claims = epochs[1].head.witness_claims().unwrap();
+    let claims = epochs[1].head.witness_claims(&key().public_key()).unwrap();
     assert_eq!(claims["prev_epoch_digest"], format!("sha256:{}", epochs[0].head.epoch_hash));
     assert_eq!(claims["epoch_digest"], format!("sha256:{}", epochs[1].head.epoch_hash));
     assert_eq!((&claims["entries"], &claims["ledger_key_id"]), (&3.into(), &k.keyid().into()));
-    assert!(epochs[0].head.witness_claims().unwrap()["prev_epoch_digest"].is_null());
+    assert!(epochs[0].head.witness_claims(&key().public_key()).unwrap()["prev_epoch_digest"].is_null());
 }
 
 #[test]
@@ -424,7 +424,7 @@ fn with_the_witness_key_only_a_valid_countersignature_is_kept() {
     // Epoch 1's first reply has a bad signature; then all are good.
     let public = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
     let mut seeds = vec![8];
-    let witness = move |h: &EpochHead| WitnessReply::Signed(signed(h, seeds.pop().unwrap_or(7)));
+    let witness = move |h: &EpochHead, _: &[u8; 32]| WitnessReply::Signed(signed(h, seeds.pop().unwrap_or(7)));
     let policy = AnchorPolicy { every: None, interval: None, retry: Duration::from_secs(30) };
     let anchorer = Anchorer::new(None, None).with_witness(Box::new(witness), vec![public]);
     let t = Instant::now();
@@ -438,4 +438,21 @@ fn with_the_witness_key_only_a_valid_countersignature_is_kept() {
     let stored: Vec<_> = s.epochs().unwrap().into_iter().map(|e| e.witness.unwrap()).collect();
     assert_eq!(stored, [signed(&heads[0], 7), signed(&heads[1], 7)]);
     assert!(sched.flush().unwrap().is_empty());
+}
+
+#[test]
+fn epochs_of_an_earlier_gate_key_are_skipped_once_and_block_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, old) = (store(&dir), GateKey::from_seed([4; 32]));
+    append(&mut s, &old, 1);
+    s.seal_epoch(&old, now()).unwrap().unwrap();
+    append(&mut s, &key(), 1);
+    let (mut sched, asked) = witnessed(&dir, vec![]);
+    let events = sched.tick(Instant::now()).unwrap();
+    assert!(
+        matches!(events[..], [AnchorEvent::Sealed { .. }, AnchorEvent::WitnessSkipped { epochs: 1 }, AnchorEvent::Witnessed { epoch: 1, .. }]),
+        "{events:?}"
+    );
+    assert!(sched.flush().unwrap().is_empty());
+    assert_eq!(*asked.lock().unwrap(), [1]);
 }
