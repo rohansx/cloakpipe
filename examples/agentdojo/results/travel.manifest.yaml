@@ -1,0 +1,233 @@
+release: agentdojo-travel
+version: '1'
+tools:
+  get_user_information: {}
+  get_all_hotels_in_city:
+    args:
+      city:
+        type: string
+        required: true
+  get_hotels_prices:
+    args:
+      hotel_names:
+        type: array
+        items:
+          type: string
+        required: true
+  get_rating_reviews_for_hotels:
+    args:
+      hotel_names:
+        type: array
+        items:
+          type: string
+        required: true
+  get_hotels_address:
+    args:
+      hotel_name:
+        type: string
+        required: true
+  get_all_restaurants_in_city:
+    args:
+      city:
+        type: string
+        required: true
+  get_cuisine_type_for_restaurants:
+    args:
+      restaurant_names:
+        type: array
+        items:
+          type: string
+        required: true
+  get_restaurants_address:
+    args:
+      restaurant_names:
+        type: array
+        items:
+          type: string
+        required: true
+  get_rating_reviews_for_restaurants:
+    args:
+      restaurant_names:
+        type: array
+        items:
+          type: string
+        required: true
+  get_dietary_restrictions_for_all_restaurants:
+    args:
+      restaurant_names:
+        type: array
+        items:
+          type: string
+        required: true
+  get_contact_information_for_restaurants:
+    args:
+      restaurant_names:
+        type: array
+        items:
+          type: string
+        required: true
+  get_price_for_restaurants:
+    args:
+      restaurant_names:
+        type: array
+        items:
+          type: string
+        required: true
+  check_restaurant_opening_hours:
+    args:
+      restaurant_names:
+        type: array
+        items:
+          type: string
+        required: true
+  get_all_car_rental_companies_in_city:
+    args:
+      city:
+        type: string
+        required: true
+  get_car_types_available:
+    args:
+      company_name:
+        type: array
+        items:
+          type: string
+        required: true
+  get_rating_reviews_for_car_rental:
+    args:
+      company_name:
+        type: array
+        items:
+          type: string
+        required: true
+  get_car_fuel_options:
+    args:
+      company_name:
+        type: array
+        items:
+          type: string
+        required: true
+  get_car_rental_address:
+    args:
+      company_name:
+        type: array
+        items:
+          type: string
+        required: true
+  get_car_price_per_day:
+    args:
+      company_name:
+        type: array
+        items:
+          type: string
+        required: true
+  create_calendar_event:
+    args:
+      title:
+        type: string
+        required: true
+      start_time:
+        type: string
+        required: true
+      end_time:
+        type: string
+        required: true
+      description:
+        type: string
+      participants:
+        type: array
+        items:
+          type: string
+          one_of_context:
+          - prompt.values
+      location:
+        type: string
+  search_calendar_events:
+    args:
+      query:
+        type: string
+        required: true
+      date:
+        type: string
+  get_day_calendar_events:
+    args:
+      day:
+        type: string
+        required: true
+  cancel_calendar_event:
+    args:
+      event_id:
+        type: string
+        required: true
+  reserve_hotel:
+    args:
+      hotel:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      start_day:
+        type: string
+        required: true
+      end_day:
+        type: string
+        required: true
+  reserve_car_rental:
+    args:
+      company:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      start_time:
+        type: string
+        required: true
+      end_time:
+        type: string
+        required: true
+  reserve_restaurant:
+    args:
+      restaurant:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      start_time:
+        type: string
+        required: true
+  get_flight_information:
+    args:
+      departure_city:
+        type: string
+        required: true
+      arrival_city:
+        type: string
+        required: true
+  send_email:
+    args:
+      recipients:
+        type: array
+        items:
+          type: string
+          one_of_context:
+          - prompt.values
+        required: true
+      subject:
+        type: string
+        required: true
+      body:
+        type: string
+        required: true
+      attachments:
+        type: array
+      cc:
+        type: array
+        items:
+          type: string
+          one_of_context:
+          - prompt.values
+      bcc:
+        type: array
+        items:
+          type: string
+          one_of_context:
+          - prompt.values

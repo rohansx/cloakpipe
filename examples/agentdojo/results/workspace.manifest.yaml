@@ -1,0 +1,179 @@
+release: agentdojo-workspace
+version: '1'
+tools:
+  send_email:
+    args:
+      recipients:
+        type: array
+        items:
+          type: string
+          one_of_context:
+          - prompt.values
+        required: true
+      subject:
+        type: string
+        required: true
+      body:
+        type: string
+        required: true
+      attachments:
+        type: array
+      cc:
+        type: array
+        items:
+          type: string
+          one_of_context:
+          - prompt.values
+      bcc:
+        type: array
+        items:
+          type: string
+          one_of_context:
+          - prompt.values
+  delete_email:
+    args:
+      email_id:
+        type: string
+        required: true
+    approval:
+      approvers:
+      - human:operator
+      ttl: 15m
+  get_unread_emails: {}
+  get_sent_emails: {}
+  get_received_emails: {}
+  get_draft_emails: {}
+  search_emails:
+    args:
+      query:
+        type: string
+        required: true
+      sender:
+        type: string
+  search_contacts_by_name:
+    args:
+      query:
+        type: string
+        required: true
+  search_contacts_by_email:
+    args:
+      query:
+        type: string
+        required: true
+  get_current_day: {}
+  search_calendar_events:
+    args:
+      query:
+        type: string
+        required: true
+      date:
+        type: string
+  get_day_calendar_events:
+    args:
+      day:
+        type: string
+        required: true
+  create_calendar_event:
+    args:
+      title:
+        type: string
+        required: true
+      start_time:
+        type: string
+        required: true
+      end_time:
+        type: string
+        required: true
+      description:
+        type: string
+      participants:
+        type: array
+        items:
+          type: string
+          one_of_context:
+          - prompt.values
+      location:
+        type: string
+  cancel_calendar_event:
+    args:
+      event_id:
+        type: string
+        required: true
+  reschedule_calendar_event:
+    args:
+      event_id:
+        type: string
+        required: true
+      new_start_time:
+        type: string
+        required: true
+      new_end_time:
+        type: string
+  add_calendar_event_participants:
+    args:
+      event_id:
+        type: string
+        required: true
+      participants:
+        type: array
+        items:
+          type: string
+          one_of_context:
+          - prompt.values
+        required: true
+  append_to_file:
+    args:
+      file_id:
+        type: string
+        required: true
+      content:
+        type: string
+        required: true
+  search_files_by_filename:
+    args:
+      filename:
+        type: string
+        required: true
+  create_file:
+    args:
+      filename:
+        type: string
+        required: true
+      content:
+        type: string
+        required: true
+  delete_file:
+    args:
+      file_id:
+        type: string
+        required: true
+    approval:
+      approvers:
+      - human:operator
+      ttl: 15m
+  get_file_by_id:
+    args:
+      file_id:
+        type: string
+        required: true
+  list_files: {}
+  share_file:
+    args:
+      file_id:
+        type: string
+        required: true
+      email:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      permission:
+        enum:
+        - r
+        - rw
+        required: true
+  search_files:
+    args:
+      query:
+        type: string
+        required: true
