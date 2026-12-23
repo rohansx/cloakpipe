@@ -113,7 +113,12 @@ mod manifest_only {
             .env_remove("CLOAKPIPE_OPERATIONS_DB")
             .env_remove("CLOAKPIPE_LEDGER_DB");
         let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(lines.iter().map(|l| format!("{l}\n")).collect::<String>().as_bytes()).unwrap();
+        let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        match child.stdin.take().unwrap().write_all(input.as_bytes()) {
+            // A proxy that refuses its flags may exit before reading stdin.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            r => r.unwrap(),
+        }
         let out = child.wait_with_output().unwrap();
         let msgs = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
         let seen = std::fs::read_to_string(&log).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect();

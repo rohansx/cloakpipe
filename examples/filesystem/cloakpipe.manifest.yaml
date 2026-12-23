@@ -4,6 +4,11 @@
 # declared, so write_file, edit_file, move_file and create_directory are
 # refused as undeclared_tool, and an argument not listed here as
 # undeclared_argument. The Cedar policy keeps secrets files out of reach.
+#
+# Every path must be absolute and canonical (no `.` or `..` segment, no `//`,
+# no trailing `/`). The policy matches paths as text, and the server resolves
+# `/repo/.env/.` to `/repo/.env`; without this pattern that read gets past a
+# rule written for `*.env`.
 release: coding-agent-fs
 version: "1"
 policy: ./policies/readonly.cedar
@@ -11,21 +16,21 @@ tools:
   list_allowed_directories: {}
   list_directory:
     args:
-      path: { type: string, max_len: 4096, required: true }
+      path: { type: string, max_len: 4096, pattern: '^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))+$', required: true }
   directory_tree:
     args:
-      path: { type: string, max_len: 4096, required: true }
+      path: { type: string, max_len: 4096, pattern: '^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))+$', required: true }
       excludePatterns: { type: array, max_len: 50, items: { type: string, max_len: 256 } }
   search_files:
     args:
-      path: { type: string, max_len: 4096, required: true }
+      path: { type: string, max_len: 4096, pattern: '^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))+$', required: true }
       pattern: { type: string, max_len: 256, required: true }
       excludePatterns: { type: array, max_len: 50, items: { type: string, max_len: 256 } }
   get_file_info:
     args:
-      path: { type: string, max_len: 4096, required: true }
+      path: { type: string, max_len: 4096, pattern: '^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))+$', required: true }
   read_text_file:
     args:
-      path: { type: string, max_len: 4096, required: true }
+      path: { type: string, max_len: 4096, pattern: '^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))+$', required: true }
       head: { type: integer, min: 1 }
       tail: { type: integer, min: 1 }

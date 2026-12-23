@@ -30,6 +30,29 @@ may contain breaking changes; these are marked **Breaking**.
   `gen_ai.tool.name` and `gen_ai.tool.call.arguments` are calls, one session
   per trace, and a `cloakpipe.task` attribute gives the task context
   ([docs/INFER.md](docs/INFER.md)).
+- `cloakpipe audit`: reads local Claude Code and Codex session files and the
+  MCP configs of Claude Code, Cursor and Codex, and reports what the agents
+  did: MCP against built-in tool calls, servers configured and called (with
+  credentials written inline in a config), side-effecting shell commands,
+  secret files touched and credentials stored in transcripts, as
+  fingerprints, never values. `--captures <dir>` exports the MCP calls in
+  capture format, one directory per server, so `infer` drafts a contract
+  from history and `infer --diff` backtests one against it. `--json`,
+  `--since DAYS` ([docs/AUDIT.md](docs/AUDIT.md)). Built-in calls are
+  exported too, as `claude-code-builtin` and `codex-builtin`.
+- `cloakpipe hook`: the gate as a Claude Code `PreToolUse` hook for the
+  built-in tools (Bash, Read, Edit, Write, WebFetch, ...), which in session
+  history far outnumber MCP calls. Same manifest format, Cedar policy,
+  counters and signed ledger as `mcp-proxy`; a refusal is a `deny` with the
+  reason, an allowed call goes on to Claude Code's own permission rules, and
+  any error blocks the call (exit 2). Policy counters (`Bash_1h`) count
+  across invocations, parallel ones included; `side_effect` tools are refused at start.
+  `--mode shadow`, `--include-mcp`
+  ([examples/claude-code-hook](examples/claude-code-hook/README.md)).
+- `infer` drafts `[^-][\s\S]*` for one-word values never seen starting with
+  `-` (git refs, branch names, paths), so an option such as `--output=/x`
+  passed as an argument is refused. Long histories list the first five
+  outliers per tool, not hundreds, and shape-only captures are noted once.
 
 ### Changed
 
@@ -50,6 +73,14 @@ may contain breaking changes; these are marked **Breaking**.
   of holding the run until its timeout.
 - `infer` no longer suggests an approval threshold at or above the drafted
   `max`, where it could never fire.
+- `examples/filesystem`: the policy matched paths as text, so
+  `/project/.env/.` (which the server reads as `.env`) got past it. Paths
+  must now be absolute and canonical, and `.envrc`, SSH keys other than
+  `id_rsa`, `.aws`, `.kube`, `.docker`, `.npmrc`, `.pypirc`, `.netrc` and
+  `.git-credentials` are refused too. Found by running the reference
+  filesystem server behind the gate on a real repository in E2B.
+- Gates started at the same moment on a new `CLOAKPIPE_HOME` no longer fail
+  on a half-written `gate.key` or a busy `state.db`.
 
 ## [0.15.0] - 2026-11-24
 

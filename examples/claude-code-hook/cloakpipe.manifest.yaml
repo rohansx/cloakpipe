@@ -1,0 +1,54 @@
+# Claude Code's built-in tools under the gate, through `cloakpipe hook`
+# (a PreToolUse hook). Tool names are Claude Code's own. Closed by default:
+# a tool not listed here (Agent, NotebookEdit, ...) is refused as
+# undeclared_tool, and an argument not listed as undeclared_argument.
+#
+# File paths must be absolute and canonical (no `.` or `..` segment, no `//`,
+# no trailing `/`): the policy matches them as text, and Claude Code opens
+# `/repo/.env/.` as `/repo/.env`.
+#
+# Start from your own history instead of this file:
+#   cloakpipe audit --captures caps/
+#   cloakpipe infer caps/claude-code-builtin/ --release claude-code --out draft.yaml
+# and run it with --mode shadow until `infer --diff` shows no false refusals.
+release: claude-code
+version: "1"
+policy: ./policies/coding.cedar
+tools:
+  Bash:
+    args:
+      command: { type: string, max_len: 20000, required: true }
+      description: { type: string, max_len: 500 }
+      timeout: { type: integer, min: 0, max: 3600000 }
+      run_in_background: { type: boolean }
+  Read:
+    args:
+      file_path: { type: string, max_len: 4096, pattern: '^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))+$', required: true }
+      offset: { type: integer, min: 0 }
+      limit: { type: integer, min: 1 }
+      pages: { type: string, max_len: 20 }
+  Edit:
+    args:
+      file_path: { type: string, max_len: 4096, pattern: '^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))+$', required: true }
+      old_string: { type: string, max_len: 200000, required: true }
+      new_string: { type: string, max_len: 200000, required: true }
+      replace_all: { type: boolean }
+  Write:
+    args:
+      file_path: { type: string, max_len: 4096, pattern: '^(/([^/.][^/]*|\.[^/.][^/]*|\.\.[^/]+))+$', required: true }
+      content: { type: string, max_len: 1000000, required: true }
+  Glob:
+    args:
+      pattern: { type: string, max_len: 1000, required: true }
+      path: { type: string, max_len: 4096 }
+  WebFetch:
+    args:
+      url: { type: string, max_len: 4096, pattern: 'https://[\s\S]*', required: true }
+      prompt: { type: string, max_len: 10000, required: true }
+      offset: { type: integer, min: 0 }
+  WebSearch:
+    args:
+      query: { type: string, max_len: 1000, required: true }
+      allowed_domains: { type: array, max_len: 50, items: { type: string, max_len: 253 } }
+      blocked_domains: { type: array, max_len: 50, items: { type: string, max_len: 253 } }
+      mode: { type: string, max_len: 20 }

@@ -36,3 +36,6 @@ models/
 
 # docker/compose.example.yaml reads the listen token from here.
 docker/listen.token
+__pycache__/
+*.pyc
+!crates/cloakpipe-cli/src/audit/

@@ -72,3 +72,22 @@ fn an_unopenable_store_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     assert!(Counters::open(dir.path().join("missing-dir").join("state.db")).is_err());
 }
+
+/// `cloakpipe hook` processes and `mcp-proxy` may open one new file at once.
+#[test]
+fn concurrent_first_opens_all_succeed() {
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    start.wait();
+                    Counters::open(&path).unwrap().record("r", "t", 1).unwrap();
+                });
+            }
+        });
+        assert_eq!(Counters::open(&path).unwrap().stored_calls().unwrap(), 16);
+    }
+}

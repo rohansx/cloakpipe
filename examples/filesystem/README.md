@@ -7,7 +7,7 @@ for one project, but read-only, and never its secrets files.
 | File | What it is |
 |---|---|
 | [`cloakpipe.manifest.yaml`](cloakpipe.manifest.yaml) | Declares only the reading tools (`read_text_file`, `list_directory`, `directory_tree`, `search_files`, `get_file_info`, `list_allowed_directories`) and their arguments. `write_file`, `edit_file`, `move_file` and `create_directory` are not declared, so they are refused as `undeclared_tool`. |
-| [`policies/readonly.cedar`](policies/readonly.cedar) | Permits the reading tools, forbids reading `*.env`, `*.env.*`, `*.pem` and `*id_rsa*` files, and caps reads at 500 an hour. |
+| [`policies/readonly.cedar`](policies/readonly.cedar) | Permits the reading tools, forbids reading `.env` and `.envrc` files, SSH and other private keys, cloud credentials (`.aws`, `.kube`, `.docker`) and registry tokens (`.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`), and caps reads at 500 an hour. |
 
 Check both files load:
 
@@ -60,6 +60,12 @@ echo 'API_TOKEN=do-not-leak' > "$project/.env"
 {"result":{"content":[{"type":"text","text":"hello from the project…"id":2}
 ```
 <!-- check-docs: absent fs do-not-leak -->
+
+Paths must be absolute and canonical (the manifest's `pattern`): the policy
+matches them as text, and the server would read `/project/.env/.` as
+`/project/.env`. The policy matches names, not link targets: a symlink in the
+project that points at `.env` is read. Serve a directory without secrets, or
+resolve links first.
 
 The README is read, the `.env` file is refused by the `no-secrets` policy
 without its contents ever reaching the agent, and the write is refused

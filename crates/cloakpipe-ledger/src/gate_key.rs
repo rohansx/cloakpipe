@@ -150,7 +150,9 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
-/// Create `path` (never overwriting) readable only by the owner.
+/// Create `path` (never overwriting) readable only by the owner. Written
+/// whole under a temporary name, then linked into place, so a process
+/// starting at the same moment never reads half a key.
 fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
@@ -160,7 +162,47 @@ fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(path)?;
-    f.write_all(content.as_bytes())?;
-    f.sync_all()
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{:016x}", rand::random::<u64>()));
+    let write = |to: &Path| {
+        let mut f = opts.open(to)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    };
+    let linked = write(Path::new(&tmp)).and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        // A filesystem without hard links: create it in place.
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => write(path),
+        r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Processes that start together on a new home agree on one key, and
+    /// none reads a half-written file.
+    #[test]
+    fn concurrent_first_use_makes_one_key() {
+        for _ in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gate.key");
+            let start = std::sync::Barrier::new(16);
+            let ids: std::collections::BTreeSet<String> = std::thread::scope(|s| {
+                let runs: Vec<_> = (0..16)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            GateKey::load_or_create(&path).unwrap().0.keyid()
+                        })
+                    })
+                    .collect();
+                runs.into_iter().map(|r| r.join().unwrap()).collect()
+            });
+            assert_eq!(ids.len(), 1);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary files left");
+        }
+    }
 }

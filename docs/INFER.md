@@ -79,7 +79,7 @@ Traces carry raw values. Treat the export like a raw capture.
 | `min` / `max` | Observed range ×1.25, rounded up to two significant figures (`0` when nothing was negative). |
 | `max_len` | Longest string ×1.15, rounded up to one significant figure (3,410 → 4000). Arrays: item count. |
 | `enum` | At most six distinct values, each seen about three times or more (not free text). |
-| `pattern` | One shared class: `T-[0-9]{4,}` for ids, UUIDs, digit runs, up to three email domains or HTTPS hosts. |
+| `pattern` | One shared class: `T-[0-9]{4,}` for ids, UUIDs, digit runs, up to three email domains or HTTPS hosts. Otherwise, when every value is one word and none starts with `-` (git refs, branch and package names, paths), `[^-][\s\S]*`: an option such as `--output=/tmp/x` passed where a ref was expected is refused. |
 | `one_of_context` | The task-context path the value equals in at least `--bind-threshold` (0.9) of calls, after leftover addresses that recur in one domain are covered by an `or_pattern`. |
 | `properties`, `items` | Objects and arrays, recursively (closed objects). |
 | `side_effect: true` | Guessed from the tool name (`send`, `refund`, `delete`, …). |
