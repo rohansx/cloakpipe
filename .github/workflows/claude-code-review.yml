@@ -92,3 +92,9 @@ jobs:
           # so freeform top-level comments would only create duplicates.
           claude_args: |
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*),Bash(gh pr view:*)"
+
+      # The action hides what Claude Code answered. When the run fails, that
+      # is the reason (a refused token, a usage limit), so print only it.
+      - name: Why the review failed
+        if: failure()
+        run: jq -r '[.[]? | select(.type == "result" and .is_error) | .result // .subtype] | last' "$RUNNER_TEMP/claude-execution-output.json"
