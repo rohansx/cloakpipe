@@ -882,9 +882,10 @@ proptest! {
     }
 
     #[test]
-    fn junit_ids_roundtrip_through_escaping(class in "[^\u{0}-\u{1f}]{0,12}", name in "[^\u{0}-\u{1f}]{1,12}") {
+    fn junit_ids_roundtrip_through_escaping(class in "[^\u{0}-\u{1f}\u{fffe}\u{ffff}]{0,12}", name in "[^\u{0}-\u{1f}\u{fffe}\u{ffff}]{1,12}") {
         let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
         let xml = suite(&format!(r#"<testcase classname="{}" name="{}"/>"#, esc(&class), esc(&name)));
+        // U+FFFE and U+FFFF are excluded: XML forbids them and the importer refuses them.
         // Attribute-value normalisation is the only transformation.
         let run = from_junit(&xml, &meta());
         if name.trim().is_empty() {
