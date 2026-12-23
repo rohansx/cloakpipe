@@ -10,7 +10,7 @@ use cloakpipe_ledger::decision::{Event, Outcome};
 use cloakpipe_ledger::{GateKey, LedgerStore};
 use cloakpipe_mcp::broker::{task_dir, ApprovalBroker, BrokerConfig, RequestStatus};
 use cloakpipe_mcp::operations::OperationStore;
-use cloakpipe_mcp::session::Session;
+use cloakpipe_mcp::session::{NewSession, Session, SessionStore};
 use cloakpipe_mcp::{Action, DecisionLog, Denial, GateMode, Interceptor, ProxyContext, ToolGate};
 use cloakpipe_receipt::approval::{sign_approval, Approval};
 use cloakpipe_receipt::dsse::TrustedKey;
@@ -175,6 +175,30 @@ fn a_record_that_names_no_task_is_the_implicit_sessions() {
     b.poll_once().unwrap();
     assert_eq!(g.check("issue_refund", Some(&args), &now()), Err(Denial::ApprovalDenied));
     assert_eq!(g.authorize_in(&one, "issue_refund", Some(&args), &now()).map(|_| ()), Err(Denial::ApprovalRequired));
+}
+
+#[test]
+fn a_gate_with_sessions_only_takes_records_that_name_a_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = StubBroker::start(SECRET);
+    let mut store = SessionStore::open(dir.path().join("state.db")).unwrap();
+    let new = NewSession { release: "refunds".into(), principal: None, parent: None, task: task("t-1"), max_steps: None, ttl_secs: 600 };
+    let (row, _) = store.create(new, chrono::Utc::now().timestamp(), |_| Ok(())).unwrap();
+    let m = Manifest::parse_str(MANIFEST, Path::new(".")).unwrap();
+    let g = ToolGate::from_manifest(GateMode::Enforce, &m).with_sessions(store, None).unwrap().with_approvals(dir.path(), trusted());
+    let b = ApprovalBroker::manual(BrokerConfig::new(&stub.url(), SECRET.to_vec()), &g, vec![]).unwrap();
+    let g = g.with_broker(b.clone());
+    let s = g.session(Some(&row.id), chrono::Utc::now().timestamp()).unwrap();
+    let args = refund();
+    g.request_approval_in(&s, "issue_refund", Some(&args), None);
+    let fp = g.approval_request_in(&s, "issue_refund", Some(&args)).unwrap().fingerprint;
+
+    stub.finish(json!({"fingerprint": fp, "status": "denied"}));
+    b.poll_once().unwrap();
+    assert_eq!(g.authorize_in(&s, "issue_refund", Some(&args), &now()).err(), Some(Denial::ApprovalRequired));
+    stub.finish(record(&g, &fp, "t-1", "approved"));
+    b.poll_once().unwrap();
+    assert!(g.authorize_in(&s, "issue_refund", Some(&args), &now()).is_ok());
 }
 
 #[test]
