@@ -5,10 +5,10 @@ until a signed receipt for that exact call is in the gate's approvals
 directory ([MANIFEST.md](MANIFEST.md#approval),
 [ACTION_BOUNDARY.md](ACTION_BOUNDARY.md#approval-receipts)). You can make
 receipts by hand with `cloakpipe approve`, or let an **approval broker**
-route the request to a human and hand the receipt back. CloakPipe Cloud is
-one such broker. The protocol below is open: any service that implements
-it works the same way, and the gate trusts it no further than the approver
-keys you pin.
+route the request to a human and hand the receipt back. The protocol below
+is open: any service that implements it works, and the gate trusts it no
+further than the approver keys you pin. Today that is a broker you run
+yourself: CloakPipe Cloud, a hosted one, is coming and not available yet.
 
 ```
  agent ──tools/call──> gate ──refused: approval_required──> agent (retries later)

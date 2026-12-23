@@ -41,6 +41,8 @@ may contain breaking changes; these are marked **Breaking**.
 - `POST /decide` keeps up to 10,000 calls awaiting an outcome per session
   (100,000 in all) instead of 10,000 in all.
 - The state database (`--state-db`) is created readable by its owner only.
+- `der` and `pin-project-lite` are updated: their authors withdrew the versions
+  used before.
 
 ### Fixed
 

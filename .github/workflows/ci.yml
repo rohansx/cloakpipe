@@ -1,12 +1,13 @@
 name: CI
 
 on:
-  # Every pushed branch is tested, so stacked feature branches get CI before
-  # their base merges; PRs into main are tested as merge commits too.
+  # A commit on a PR is tested once, as the merge into its base (any base, so
+  # stacked PRs too), and main again after the merge. A branch without a PR is
+  # tested on request, from the Actions tab.
   push:
-    branches: ["**"]
-  pull_request:
     branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -187,10 +188,9 @@ jobs:
     # Real external anchoring: freetsa.org, DigiCert and rekor.sigstore.dev.
     # Every offline anchoring test (recorded responses) already runs in
     # `test`; this job proves the live services still accept and answer what
-    # we send. Push only (not PRs), bounded by a timeout, and allowed to fail
+    # we send. Bounded by a timeout, and allowed to fail
     # the build: a broken anchor path must be seen.
     name: live external anchoring
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     needs: test
     timeout-minutes: 20
@@ -243,9 +243,8 @@ jobs:
   docs-network:
     # The doc walkthroughs that download something (the filesystem example
     # runs the real @modelcontextprotocol/server-filesystem through npx).
-    # Push only, like live-anchor: it depends on the npm registry.
+    # Like live-anchor, it depends on an outside service: the npm registry.
     name: docs walkthroughs (network)
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     needs: test
     timeout-minutes: 15
@@ -572,9 +571,7 @@ jobs:
             });
 
   docker:
-    # Validate the image builds. Gated to push (it's a full release build) so
-    # routine PRs stay fast.
-    if: github.event_name == 'push'
+    # Validate the image builds.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
