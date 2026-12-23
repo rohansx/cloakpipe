@@ -56,7 +56,7 @@ use crate::events::{DecisionRecord, EventKind, EventSink, GateEvent};
 use crate::servers::{ServerTools, StdioServer, DISCOVERY_TIMEOUT, GATE_NAME, PROTOCOL_VERSION};
 use crate::tools_lock::ToolsLock;
 use crate::broker::RequestStatus;
-use crate::gate::{Denial, GateMode, OperationKey, ToolGate};
+use crate::gate::{Charge, Denial, GateMode, OperationKey, ToolGate};
 use crate::operations::{Begin, OperationState, OperationStore, Origin, ReconcileError};
 use crate::session::Session;
 
@@ -577,7 +577,24 @@ impl Interceptor {
                                 Coordinated::Deny(d) => refusal = Some((d, true)),
                             }
                         }
-                        // Answered from the store or refused by it: not forwarded.
+                        // Charge the session for a call that is now sure to be
+                        // forwarded (a replay is not): in shadow mode, too,
+                        // where a limit reached is only a finding.
+                        let mut charged = None;
+                        if forwarding && replay.is_none() && !matches!(refusal, Some((_, true))) {
+                            let charge = gate.charge(s, &tool, arguments, &now).unwrap_or_else(|d| Charge { id: None, refusal: Some((d, true)) });
+                            charged = charge.id;
+                            match charge.refusal {
+                                Some((d, true)) => {
+                                    refusal = Some((d, true));
+                                    if let Some(request) = started.take() {
+                                        unstart(operations, pending, &request);
+                                    }
+                                }
+                                finding => refusal = refusal.or(finding),
+                            }
+                        }
+                        // Answered from the store or refused: not forwarded.
                         if replay.is_some() || matches!(refusal, Some((_, true))) {
                             if let Some(id) = counted.take() {
                                 gate.forget_forwarded(id);
@@ -650,6 +667,9 @@ impl Interceptor {
                             // (it was never sent) and refuse.
                             if let Some(id) = counted.take() {
                                 gate.forget_forwarded(id);
+                            }
+                            if let Some(id) = &charged {
+                                gate.uncharge(s, id);
                             }
                             if let Some(request) = started {
                                 unstart(operations, pending, &request);

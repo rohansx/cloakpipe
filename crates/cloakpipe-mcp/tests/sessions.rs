@@ -219,3 +219,98 @@ fn an_operation_started_before_tasks_were_stored_names_none() {
     let entries = LedgerStore::open(dir.path().join("ledger.db").to_str().unwrap()).unwrap().decisions().unwrap();
     assert_eq!((entries.len(), entries[0].task_id.as_deref()), (1, None), "{entries:?}");
 }
+
+// ── budgets of an implicit session ──────────────────────────────────────
+
+/// A gate whose manifest limits its one session.
+fn limited(dir: &Path, mode: GateMode, limits: &str) -> Interceptor {
+    let m = Manifest::parse_str(&format!("{MANIFEST}{limits}"), Path::new(".")).unwrap();
+    let g = ToolGate::from_manifest(mode, &m)
+        .with_task_context(Some(task("t-1")))
+        .unwrap()
+        .with_approvals(dir.join("approvals"), trusted())
+        .with_operations(OperationStore::open(dir.join("ops.db")).unwrap())
+        .unwrap();
+    let decisions = DecisionLog::open(dir.join("ledger.db").to_str().unwrap(), GateKey::from_seed([9; 32])).unwrap();
+    Interceptor::new(ProxyContext { pii: None, ledger_db: None, release: None, gate: Some(g), decisions: Some(decisions), events: vec![], capture: None })
+        .unwrap()
+}
+
+/// Make a call: "forwarded", "replayed", or the reason it was refused.
+fn call(i: &Interceptor, id: u64, tool: &str, args: Value) -> String {
+    let msg = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": args}});
+    match &i.on_agent_line(&msg.to_string())[..] {
+        [Action::ToUpstream { .. }] => "forwarded".into(),
+        [Action::ToAgent(reply)] => {
+            let reply: Value = serde_json::from_str(reply).unwrap();
+            reply["error"]["data"]["reason"].as_str().unwrap_or("replayed").into()
+        }
+        other => panic!("{} actions", other.len()),
+    }
+}
+
+#[test]
+fn only_forwarded_calls_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let i = limited(dir.path(), GateMode::Enforce, "loop: { max_steps: 3, max_repeats: 2 }\n");
+    // Refused, or waiting for approval: neither a step nor a repeat.
+    for id in 0..5 {
+        assert_eq!(call(&i, id, "issue_refund", refund()), "approval_required");
+        assert_eq!(call(&i, id, "issue_refund", json!({"amount": -1})), "argument_invalid");
+    }
+    let mail = json!({"to": "t-1@customer.example"});
+    assert_eq!(call(&i, 10, "send_email", mail.clone()), "forwarded");
+    i.on_upstream_line("default", &json!({"jsonrpc": "2.0", "id": 10, "result": {"content": []}}).to_string());
+    // Answered from the operations store: not sent, so not counted.
+    for id in 11..16 {
+        assert_eq!(call(&i, id, "send_email", mail.clone()), "replayed");
+    }
+    // An entry that cannot be written: the call is not sent, nor counted.
+    let db = rusqlite::Connection::open(dir.path().join("ledger.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER full BEFORE INSERT ON decisions BEGIN SELECT RAISE(ABORT, 'disk full'); END;").unwrap();
+    for id in 20..25 {
+        assert_eq!(call(&i, id, "issue_refund", json!({"amount": 1})), "fail_closed");
+    }
+    db.execute_batch("DROP TRIGGER full;").unwrap();
+    assert_eq!(call(&i, 30, "issue_refund", json!({"amount": 1})), "forwarded");
+    assert_eq!(call(&i, 31, "issue_refund", json!({"amount": 1})), "forwarded");
+    // No budget left: nobody is asked to approve it.
+    assert_eq!(call(&i, 32, "issue_refund", refund()), "budget_exceeded");
+    assert_eq!(call(&i, 33, "issue_refund", json!({"amount": 2})), "budget_exceeded");
+    assert_eq!(call(&i, 34, "send_email", mail), "budget_exceeded", "stopped");
+    // The entries name no session: there is only the one.
+    let entries = LedgerStore::open(dir.path().join("ledger.db").to_str().unwrap()).unwrap().decisions().unwrap();
+    assert!(entries.iter().all(|e| e.session.is_none() && e.task_id.as_deref() == Some("t-1")));
+}
+
+#[test]
+fn a_loop_of_an_implicit_session_is_broken() {
+    let dir = tempfile::tempdir().unwrap();
+    let i = limited(dir.path(), GateMode::Enforce, "loop: { max_repeats: 2 }\n");
+    let made: Vec<String> = (0..4).map(|id| call(&i, id, "issue_refund", json!({"amount": 1}))).collect();
+    assert_eq!(made, ["forwarded", "forwarded", "loop_detected", "loop_detected"]);
+}
+
+#[test]
+fn a_side_effect_over_budget_is_released_not_left_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let i = limited(dir.path(), GateMode::Enforce, "loop: { max_steps: 1 }\n");
+    assert_eq!(call(&i, 1, "issue_refund", json!({"amount": 1})), "forwarded");
+    assert_eq!(call(&i, 2, "send_email", json!({"to": "t-1@customer.example"})), "budget_exceeded");
+    drop(i);
+    // A gate started anew has a new session, and may do it.
+    let i = limited(dir.path(), GateMode::Enforce, "loop: { max_steps: 1 }\n");
+    assert_eq!(call(&i, 1, "send_email", json!({"to": "t-1@customer.example"})), "forwarded");
+}
+
+#[test]
+fn shadow_mode_records_a_limit_and_forwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let i = limited(dir.path(), GateMode::Shadow, "loop: { max_steps: 1 }\n");
+    for id in 0..3 {
+        assert_eq!(call(&i, id, "issue_refund", json!({"amount": id})), "forwarded");
+    }
+    let entries = LedgerStore::open(dir.path().join("ledger.db").to_str().unwrap()).unwrap().decisions().unwrap();
+    let found: Vec<(&str, bool)> = entries.iter().map(|e| (e.reason.as_str(), e.forwarded)).collect();
+    assert_eq!(found, [("ok", true), ("budget_exceeded", true), ("budget_exceeded", true)]);
+}

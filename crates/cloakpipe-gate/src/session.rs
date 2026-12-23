@@ -15,7 +15,9 @@
 //! - A session is live until it is closed, expires, or its parent's ends. An
 //!   ended one keeps its row without the task context's values.
 
+use crate::gate::Denial;
 use cloakpipe_policy::{create_private, retry_busy};
+use cloakpipe_release::v1::Limits;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{json, Value};
@@ -30,6 +32,8 @@ pub struct Session {
     pub(crate) id: Option<String>,
     /// The trusted task context (never from the agent).
     pub(crate) task: Option<Value>,
+    /// Why it may make no more calls (`budget_exceeded`, `loop_detected`).
+    pub(crate) exhausted: Option<Denial>,
 }
 
 impl std::fmt::Debug for Session {
@@ -43,7 +47,7 @@ impl Session {
     /// The explicit session `id` about `task`, an object with a non-empty
     /// string `taskId`: approvals and operation ids are bound to it.
     pub fn new(id: String, task: Value) -> Result<Self, String> {
-        let session = Self { id: Some(id), task: Some(task) };
+        let session = Self { id: Some(id), task: Some(task), exhausted: None };
         match session.task_id() {
             Some(t) if !t.is_empty() => Ok(session),
             _ => Err("the task must be an object with a non-empty string taskId".into()),
@@ -100,6 +104,8 @@ impl From<rusqlite::Error> for SessionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
     Active,
+    /// A limit was reached: no more calls, until it is closed.
+    Exhausted,
     Closed,
 }
 
@@ -107,6 +113,7 @@ impl SessionState {
     pub fn as_str(&self) -> &'static str {
         match self {
             SessionState::Active => "active",
+            SessionState::Exhausted => "exhausted",
             SessionState::Closed => "closed",
         }
     }
@@ -148,6 +155,11 @@ impl SessionRow {
         self.task["taskId"].as_str().unwrap_or_default()
     }
 
+    /// Why it may make no more calls, if so.
+    pub(crate) fn exhausted(&self) -> Option<Denial> {
+        (self.state == SessionState::Exhausted).then(|| exhausted(self.reason.as_deref()))
+    }
+
     /// Whether it is neither closed nor expired (its parent may be).
     pub fn live_at(&self, now: i64) -> bool {
         self.state != SessionState::Closed && now < self.expires_at
@@ -172,6 +184,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         max_steps: r.get(5)?,
         state: match r.get::<_, String>(6)?.as_str() {
             "active" => SessionState::Active,
+            "exhausted" => SessionState::Exhausted,
             "closed" => SessionState::Closed,
             _ => return Err(corrupt(6, "unrecognised session state")),
         },
@@ -200,12 +213,70 @@ fn live_chain(conn: &Connection, id: &str, now: i64) -> Result<Option<Vec<Sessio
     Ok(Some(rows).filter(|r| !r.is_empty() && r.iter().all(|s| s.live_at(now))))
 }
 
-/// End a session: its context's values go, the row stays as a record.
+/// A call to charge a session for.
+pub(crate) struct Call<'a> {
+    pub release: &'a str,
+    pub tool: &'a str,
+    pub fingerprint: &'a [u8; 32],
+    /// The gate's manifest's.
+    pub limits: &'a Limits,
+    pub now: i64,
+}
+
+/// The id of the implicit session in a store of its own.
+pub(crate) const IMPLICIT: &str = "implicit";
+
+fn exhausted(reason: Option<&str>) -> Denial {
+    match reason {
+        Some("loop_detected") => Denial::LoopDetected,
+        _ => Denial::BudgetExceeded,
+    }
+}
+
+/// The first limit of `chain` that leaves no room for `call`, and whose it
+/// is. The manifest's limits hold for the sessions of its release; a
+/// session's own can only lower them.
+fn limit_reached<'a>(conn: &Connection, chain: &'a [SessionRow], call: &Call<'_>) -> Result<Option<(&'a SessionRow, Denial)>, SessionError> {
+    let reached = |sql: &str, args: &[&dyn rusqlite::ToSql], max: Option<u64>| -> Result<bool, SessionError> {
+        let Some(max) = max else { return Ok(false) };
+        let used: u64 = conn.prepare_cached(sql)?.query_row(args, |r| r.get(0))?;
+        Ok(used >= max)
+    };
+    let default = Limits::default();
+    for s in chain {
+        if s.state == SessionState::Exhausted {
+            return Ok(Some((s, exhausted(s.reason.as_deref()))));
+        }
+        let limits = if s.release == call.release { call.limits } else { &default };
+        let max_steps = [s.max_steps, limits.max_steps].into_iter().flatten().min();
+        if reached("SELECT count(*) FROM session_calls WHERE session = ?1", &[&s.id], max_steps)?
+            || reached(
+                "SELECT count(*) FROM session_calls WHERE session = ?1 AND tool = ?2",
+                &[&s.id, &call.tool],
+                limits.max_calls.get(call.tool).copied(),
+            )?
+        {
+            return Ok(Some((s, Denial::BudgetExceeded)));
+        }
+    }
+    if let Some(repeats) = call.limits.max_repeats {
+        let since = call.now.saturating_sub(i64::try_from(repeats.window_secs).unwrap_or(i64::MAX));
+        let sql = "SELECT count(*) FROM session_calls WHERE session = ?1 AND at > ?2 AND fingerprint = ?3";
+        if reached(sql, &[&chain[0].id, &since, &&call.fingerprint[..]], Some(repeats.max))? {
+            return Ok(Some((&chain[0], Denial::LoopDetected)));
+        }
+    }
+    Ok(None)
+}
+
+/// End a session: its calls and its context's values go, the row stays as a
+/// record.
 fn end(tx: &Transaction<'_>, s: &SessionRow, reason: &str) -> Result<(), SessionError> {
     tx.execute(
         "UPDATE sessions SET state = 'closed', reason = ?2, task = ?3 WHERE id = ?1",
         params![s.id, reason, json!({ "taskId": s.task_id() }).to_string()],
     )?;
+    tx.execute("DELETE FROM session_calls WHERE session = ?1", params![s.id])?;
     Ok(())
 }
 
@@ -274,9 +345,73 @@ impl SessionStore {
                 opened_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS sessions_parent ON sessions (parent);",
+            CREATE INDEX IF NOT EXISTS sessions_parent ON sessions (parent);
+            CREATE TABLE IF NOT EXISTS session_calls (
+                charge TEXT NOT NULL,
+                session TEXT NOT NULL REFERENCES sessions(id),
+                tool TEXT NOT NULL,
+                fingerprint BLOB NOT NULL,
+                at INTEGER NOT NULL,
+                PRIMARY KEY (charge, session)
+            );
+            CREATE INDEX IF NOT EXISTS session_calls_by_session ON session_calls (session, at);",
         )?;
         Ok(Self { conn })
+    }
+
+    /// The calls of a gate's implicit session, kept in memory: they are
+    /// forgotten when the gate stops, as the session is.
+    pub(crate) fn implicit(release: &str) -> Result<Self, SessionError> {
+        let store = Self::open(":memory:")?;
+        store.conn.execute(
+            "INSERT INTO sessions (id, token_hash, release, task, state, opened_at, expires_at) VALUES (?1, x'', ?2, '{}', 'active', 0, ?3)",
+            params![IMPLICIT, release, i64::MAX],
+        )?;
+        Ok(store)
+    }
+
+    /// Charge the session `id` and its ancestors for `call`, about to be
+    /// forwarded: the charge's id, and the limit it reached if any. Checking
+    /// and counting are one transaction, so the limits hold across every
+    /// gate that shares the database.
+    ///
+    /// With `enforce`, a call over a limit is not charged (no id), and the
+    /// session whose limit it is, is exhausted. Without, it is charged and
+    /// the limit only reported. A session that ended meanwhile is neither.
+    pub(crate) fn charge(&mut self, id: &str, call: &Call<'_>, enforce: bool) -> Result<(Option<String>, Option<Denial>), SessionError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let chain = live_chain(&tx, id, call.now)?.filter(|c| c[0].release == call.release);
+        let Some(chain) = chain else { return Ok((None, Some(Denial::SessionInvalid))) };
+        let finding = limit_reached(&tx, &chain, call)?;
+        if let (Some((s, denial)), true) = (&finding, enforce) {
+            tx.execute(
+                "UPDATE sessions SET state = 'exhausted', reason = ?2 WHERE id = ?1 AND state = 'active'",
+                params![s.id, denial.code()],
+            )?;
+            tx.commit()?;
+            return Ok((None, Some(denial.clone())));
+        }
+        let charge = random_hex(16);
+        for s in &chain {
+            tx.execute(
+                "INSERT INTO session_calls (charge, session, tool, fingerprint, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![charge, s.id, call.tool, &call.fingerprint[..], call.now],
+            )?;
+        }
+        tx.commit()?;
+        Ok((Some(charge), finding.map(|(_, d)| d)))
+    }
+
+    /// Withdraw a charge for a call that was not forwarded after all.
+    pub(crate) fn uncharge(&self, charge: &str) -> Result<(), SessionError> {
+        self.conn.execute("DELETE FROM session_calls WHERE charge = ?1", params![charge])?;
+        Ok(())
+    }
+
+    /// Whether [`Self::charge`] would refuse `call` now, changing nothing.
+    pub(crate) fn limit_reached(&self, id: &str, call: &Call<'_>) -> Result<Option<Denial>, SessionError> {
+        let Some(chain) = live_chain(&self.conn, id, call.now)? else { return Ok(Some(Denial::SessionInvalid)) };
+        Ok(limit_reached(&self.conn, &chain, call)?.map(|(_, d)| d))
     }
 
     /// Open a session at `now` (unix seconds): its row and its token, which
@@ -339,10 +474,12 @@ impl SessionStore {
     }
 
     /// The session `id` of `release` as it stands, while it and its
-    /// ancestors are live.
+    /// ancestors are live. It is exhausted if any of them is.
     pub fn live(&self, id: &str, release: &str, now: i64) -> Result<Option<SessionRow>, SessionError> {
-        let chain = live_chain(&self.conn, id, now)?;
-        Ok(chain.and_then(|c| c.into_iter().next()).filter(|s| s.release == release))
+        let Some(chain) = live_chain(&self.conn, id, now)?.filter(|c| c[0].release == release) else { return Ok(None) };
+        let spent = chain.iter().find(|s| s.state == SessionState::Exhausted);
+        let (state, reason) = spent.map(|s| (s.state, s.reason.clone())).unwrap_or((SessionState::Active, None));
+        Ok(chain.first().cloned().map(|s| SessionRow { state, reason, ..s }))
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRow>, SessionError> {

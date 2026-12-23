@@ -26,6 +26,31 @@
       "type": ["object", "null"],
       "propertyNames": { "minLength": 1 },
       "additionalProperties": { "$ref": "#/$defs/tool" }
+    },
+    "loop": {
+      "description": "What one session may do before it is stopped. Only forwarded calls count.",
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [{ "required": ["max_steps"] }, { "required": ["max_repeats"] }],
+      "dependentRequired": { "repeat_window": ["max_repeats"] },
+      "properties": {
+        "max_steps": {
+          "description": "The most calls a session may make in all; the next is refused as budget_exceeded.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_repeats": {
+          "description": "The most times a session may make the same call (tool and arguments) within repeat_window; the next is refused as loop_detected.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "repeat_window": {
+          "description": "The window max_repeats counts in, e.g. 5m. Default: 10m.",
+          "type": "string",
+          "pattern": "^(?:[0-9]+d)?(?:[0-9]+h)?(?:[0-9]+m)?(?:[0-9]+s)?$",
+          "minLength": 2
+        }
+      }
     }
   },
   "$defs": {
@@ -51,7 +76,12 @@
           "type": "string",
           "pattern": "\\{[^{}]+\\}"
         },
-        "approval": { "$ref": "#/$defs/approval" }
+        "approval": { "$ref": "#/$defs/approval" },
+        "max_calls": {
+          "description": "The most calls to this tool a session may make; the next is refused as budget_exceeded.",
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "approval": {

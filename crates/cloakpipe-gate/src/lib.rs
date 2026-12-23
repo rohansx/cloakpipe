@@ -20,5 +20,5 @@ pub mod operations;
 pub mod session;
 
 pub use cloakpipe_policy::Counters;
-pub use gate::{ApprovalRequest, ApprovedCall, Authorization, Denial, GateConfigError, GateMode, OperationKey, ToolGate};
+pub use gate::{ApprovalRequest, ApprovedCall, Authorization, Charge, Denial, GateConfigError, GateMode, OperationKey, ToolGate};
 pub use session::Session;

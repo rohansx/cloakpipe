@@ -5,6 +5,7 @@ use cloakpipe_gate::{Denial, GateConfigError, GateMode, ToolGate};
 use cloakpipe_release::v1::Manifest;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NOW: i64 = 1_800_000_000;
 
@@ -175,4 +176,131 @@ fn a_gate_with_sessions_has_no_implicit_one() {
     assert_eq!(plain.resolve_session(&token, now), Err(Denial::SessionInvalid));
     // And no gate has both.
     assert_eq!(plain.with_sessions(open(dir.path()), None).err(), Some(GateConfigError::TaskContextWithSessions));
+}
+
+// ── budgets ─────────────────────────────────────────────────────────────
+
+fn limited(dir: &Path, mode: GateMode, limits: &str) -> ToolGate {
+    let m = Manifest::parse_str(&format!("{MANIFEST}{limits}"), Path::new(".")).unwrap();
+    ToolGate::from_manifest(mode, &m).with_sessions(open(dir), None).unwrap()
+}
+
+/// One forwarded call of `id`'s: what charging it came to.
+fn charge(g: &ToolGate, id: &str, n: i64, at: i64) -> Option<Denial> {
+    let now = chrono::DateTime::from_timestamp(at, 0).unwrap().to_rfc3339();
+    let s = g.session(Some(id), at).unwrap();
+    g.charge(&s, "send_email", Some(&json!({"n": n})), &now).unwrap().refusal.map(|(d, _)| d)
+}
+
+/// 16 threads, each a gate with its own connection, call until refused.
+fn hammer(dir: &Path, ids: &[&str]) -> Vec<usize> {
+    let counts: Vec<AtomicUsize> = ids.iter().map(|_| AtomicUsize::new(0)).collect();
+    std::thread::scope(|scope| {
+        for t in 0..16 {
+            let counts = &counts;
+            scope.spawn(move || {
+                let g = limited(dir, GateMode::Enforce, "");
+                let i = t % ids.len();
+                for n in 0..40 {
+                    if charge(&g, ids[i], n, NOW).is_some() {
+                        break;
+                    }
+                    counts[i].fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    counts.into_iter().map(AtomicUsize::into_inner).collect()
+}
+
+#[test]
+fn a_budget_holds_exactly_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let budget = |id: &str, parent: Option<String>, max_steps| NewSession { max_steps, parent, ..new(id) };
+    let (alone, _) = create(&mut s, budget("t-1", None, Some(40)));
+    assert_eq!(hammer(dir.path(), &[&alone.id]), [40]);
+    let row = s.get(&alone.id).unwrap().unwrap();
+    assert_eq!((row.state, row.reason.as_deref()), (SessionState::Exhausted, Some("budget_exceeded")));
+
+    // Two children share their parent's budget, and the smaller of theirs.
+    let (parent, _) = create(&mut s, budget("t-2", None, Some(40)));
+    let (one, _) = create(&mut s, budget("t-3", Some(parent.id.clone()), Some(10)));
+    let (two, _) = create(&mut s, budget("t-4", Some(parent.id.clone()), None));
+    let used = hammer(dir.path(), &[&one.id, &two.id]);
+    assert_eq!(used.iter().sum::<usize>(), 40, "{used:?}");
+    assert!(used[0] <= 10, "{used:?}");
+    // A new child brings no new budget, nor does ending the old ones.
+    s.close(&one.id).unwrap();
+    s.close(&two.id).unwrap();
+    let (three, _) = create(&mut s, budget("t-5", Some(parent.id.clone()), None));
+    assert_eq!(charge(&limited(dir.path(), GateMode::Enforce, ""), &three.id, 1, NOW), Some(Denial::BudgetExceeded));
+}
+
+#[test]
+fn a_session_can_lower_the_manifests_limits_not_raise_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let g = limited(dir.path(), GateMode::Enforce, "loop: { max_steps: 3 }\n");
+    for (own, expected) in [(None, 3), (Some(2), 2), (Some(100), 3)] {
+        let (row, _) = create(&mut s, NewSession { max_steps: own, ..new("t-1") });
+        let allowed = (0..10).take_while(|n| charge(&g, &row.id, *n, NOW).is_none()).count();
+        assert_eq!(allowed, expected, "{own:?}");
+    }
+}
+
+#[test]
+fn a_tool_has_its_own_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let (row, _) = create(&mut s, new("t-1"));
+    let g = limited(dir.path(), GateMode::Enforce, "    max_calls: 2\n  other: {}\n");
+    let session = g.session(Some(&row.id), NOW).unwrap();
+    let now = chrono::DateTime::from_timestamp(NOW, 0).unwrap().to_rfc3339();
+    assert!(g.charge(&session, "other", None, &now).unwrap().refusal.is_none());
+    assert_eq!((0..3).map(|n| charge(&g, &row.id, n, NOW)).collect::<Vec<_>>(), [None, None, Some(Denial::BudgetExceeded)]);
+}
+
+#[test]
+fn a_repeated_call_is_a_loop_within_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let g = limited(dir.path(), GateMode::Enforce, "loop: { max_repeats: 3, repeat_window: 1m }\n");
+    let (row, _) = create(&mut s, new("t-1"));
+    for i in 0..3 {
+        assert_eq!(charge(&g, &row.id, 7, NOW + i), None);
+        assert_eq!(charge(&g, &row.id, 100 + i, NOW + i), None, "other arguments are another call");
+    }
+    // The first has left the window, so there is room for one more.
+    assert_eq!(charge(&g, &row.id, 7, NOW + 60), None);
+    assert_eq!(charge(&g, &row.id, 7, NOW + 60), Some(Denial::LoopDetected));
+    // The session is stopped, whatever it calls next and however long after.
+    assert_eq!(charge(&g, &row.id, 8, NOW + 300), Some(Denial::LoopDetected));
+    let session = g.session(Some(&row.id), NOW + 300).unwrap();
+    assert_eq!(g.authorize_in(&session, "send_email", None, "2027-01-15T08:00:00Z").err(), Some(Denial::LoopDetected));
+}
+
+#[test]
+fn shadow_mode_reports_a_limit_and_stops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    let (row, _) = create(&mut s, NewSession { max_steps: Some(1), ..new("t-1") });
+    let g = limited(dir.path(), GateMode::Shadow, "");
+    let found: Vec<_> = (0..3).map(|n| charge(&g, &row.id, n, NOW)).collect();
+    assert_eq!(found, [None, Some(Denial::BudgetExceeded), Some(Denial::BudgetExceeded)]);
+    assert_eq!(s.get(&row.id).unwrap().unwrap().state, SessionState::Active);
+}
+
+#[test]
+fn a_session_closed_since_it_was_read_is_not_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(dir.path());
+    for mode in [GateMode::Enforce, GateMode::Shadow] {
+        let (row, _) = create(&mut s, new("t-1"));
+        let g = limited(dir.path(), mode, "");
+        let session = g.session(Some(&row.id), NOW).unwrap();
+        s.close(&row.id).unwrap();
+        let charged = g.charge(&session, "send_email", None, "2027-01-15T08:00:00Z").unwrap();
+        assert_eq!((charged.id, charged.refusal), (None, Some((Denial::SessionInvalid, true))));
+    }
 }

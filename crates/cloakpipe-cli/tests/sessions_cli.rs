@@ -457,6 +457,66 @@ fn no_upstream_transport_hands_the_token_on() {
     assert_eq!(std::fs::read_to_string(dir.path().join("upstream-env.txt")).unwrap(), "None\n");
 }
 
+// ── budgets ─────────────────────────────────────────────────────────────
+
+/// Two gate processes, 8 threads each, calling until refused; thread `n`
+/// for `tokens[n % tokens.len()]`. How many calls were allowed.
+fn hammer(gates: &[&Gate; 2], tokens: &[String]) -> usize {
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..16)
+            .map(|n| {
+                scope.spawn(move || {
+                    let mut allowed = 0;
+                    for call in 0..60 {
+                        let reply = gates[n % 2].ask(Some(&tokens[(n / 2) % tokens.len()]), "read_ticket", json!({"ticket_id": format!("{n}-{call}")}));
+                        if reply["decision"] != "allow" {
+                            assert_eq!(reply["reason"], "budget_exceeded", "{reply}");
+                            break;
+                        }
+                        allowed += 1;
+                    }
+                    allowed
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).sum()
+    })
+}
+
+#[test]
+fn a_budget_is_exact_across_two_processes() {
+    let dir = setup();
+    let (a, b) = (Gate::decide(dir.path(), "ops-a.db"), Gate::decide(dir.path(), "ops-b.db"));
+    let (id, token) = a.open(json!({"task": task("t-1"), "limits": {"max_steps": 40}}));
+    assert_eq!(hammer(&[&a, &b], &[token]), 40);
+    let (_, shown) = b.admin("GET", &format!("/{id}"), Value::Null);
+    assert_eq!((shown["state"].as_str(), shown["reason"].as_str()), (Some("exhausted"), Some("budget_exceeded")));
+
+    // A parent's budget is what its children share.
+    let (parent, _) = a.open(json!({"task": task("t-2"), "limits": {"max_steps": 40}}));
+    let children: Vec<String> = ["t-3", "t-4"].iter().map(|t| a.open(json!({"task": task(t), "parent": parent})).1).collect();
+    assert_eq!(hammer(&[&a, &b], &children), 40);
+
+    // What was allowed is what the shared ledger says was.
+    let allowed = entries(dir.path()).iter().filter(|e| e.event == Event::Call && e.forwarded).count();
+    assert_eq!(allowed, 80);
+}
+
+#[test]
+fn a_stopped_session_says_why_and_the_next_one_is_not() {
+    let manifest = format!("{MANIFEST}loop: {{ max_repeats: 2, repeat_window: 5m }}\n");
+    let dir = setup_with(&manifest);
+    let g = Gate::mcp(dir.path());
+    let (_, token) = g.open_task("t-1");
+    let mcp = g.connect(&token);
+    let read = json!({"ticket_id": "T-1"});
+    let replies: Vec<Value> = (0..3).map(|_| g.call(&mcp, "read_ticket", read.clone())).collect();
+    assert_eq!(replies.iter().map(reason).collect::<Vec<_>>(), ["allowed", "allowed", "loop_detected"]);
+    assert_eq!(reason(&g.call(&mcp, "send_email", email("t-1"))), "loop_detected");
+    let (_, other) = g.open_task("t-1");
+    assert_eq!(reason(&g.call(&g.connect(&other), "read_ticket", read)), "allowed");
+}
+
 // ── start-up ────────────────────────────────────────────────────────────
 
 /// Run `mcp-proxy` with `args`, expected to refuse to start: its stderr.
