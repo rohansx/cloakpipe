@@ -1,7 +1,7 @@
 # Install, build options and other commands
 
-`cargo install --locked cloakpipe-cli@0.15.0` installs `cloakpipe` from
-crates.io, and `cargo install --locked cloakpipe-verify@0.15.0` the
+`cargo install --locked cloakpipe-cli@0.16.0` installs `cloakpipe` from
+crates.io, and `cargo install --locked cloakpipe-verify@0.16.0` the
 standalone verifier. From a checkout, use `--path crates/cloakpipe-cli`
 (or `crates/cloakpipe-verify`) instead.
 

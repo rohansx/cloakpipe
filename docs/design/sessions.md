@@ -1,6 +1,6 @@
 # Design: sessions, budgets and the loop breaker
 
-Status: proposal; nothing here is implemented. It covers steps 2 and 3 of
+Status: proposal, planned for v0.17; nothing here is implemented. It covers steps 2 and 3 of
 v0.16 in the technical specification, fitted to the code after `ToolGate`
 moved to `cloakpipe-gate`.
 
