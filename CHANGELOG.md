@@ -38,7 +38,7 @@ may contain breaking changes; these are marked **Breaking**.
   counters and signed ledger as `mcp-proxy`; a refusal is a `deny` with the
   reason, an allowed call goes on to Claude Code's own permission rules, and
   any error blocks the call (exit 2). Policy counters (`Bash_1h`) count
-  across invocations; `side_effect` tools are refused at start.
+  across invocations, parallel ones included; `side_effect` tools are refused at start.
   `--mode shadow`, `--include-mcp`
   ([examples/claude-code-hook](examples/claude-code-hook/README.md)).
 - `infer` drafts `[^-][\s\S]*` for one-word values never seen starting with
@@ -62,6 +62,8 @@ may contain breaking changes; these are marked **Breaking**.
   `id_rsa`, `.aws`, `.kube`, `.docker`, `.npmrc`, `.pypirc`, `.netrc` and
   `.git-credentials` are refused too. Found by running the reference
   filesystem server behind the gate on a real repository in E2B.
+- Gates started at the same moment on a new `CLOAKPIPE_HOME` no longer fail
+  on a half-written `gate.key` or a busy `state.db`.
 
 ## [0.15.0] - 2026-11-24
 

@@ -19,6 +19,9 @@ const HOUR: i64 = 3600;
 #[error("counter store: {0}")]
 pub struct CounterError(pub String);
 
+/// How long to wait for other processes using the store.
+const BUSY: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl From<rusqlite::Error> for CounterError {
     fn from(e: rusqlite::Error) -> Self {
         CounterError(e.to_string())
@@ -45,20 +48,39 @@ impl std::fmt::Debug for Counters {
 
 impl Counters {
     /// Open (creating if needed) the store at `path`. Its directory must exist.
+    ///
+    /// Several processes may open a new file at once, and switching it to WAL
+    /// can then fail as busy whatever the busy timeout, so that is retried
+    /// (as the decision ledger does).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CounterError> {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, SystemIoFailure};
+        let deadline = std::time::Instant::now() + BUSY;
+        loop {
+            match Self::open_once(path.as_ref()) {
+                Err(rusqlite::Error::SqliteFailure(e, _))
+                    if matches!(e.code, DatabaseBusy | DatabaseLocked | SystemIoFailure) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return Ok(result?),
+            }
+        }
+    }
+
+    fn open_once(path: &Path) -> rusqlite::Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path.as_ref(), flags)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.busy_timeout(BUSY)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
     }
 
     /// A store that lives as long as this value (tests).
     pub fn in_memory() -> Result<Self, CounterError> {
-        Self::init(Connection::open_in_memory()?)
+        Ok(Self::init(Connection::open_in_memory()?)?)
     }
 
-    fn init(conn: Connection) -> Result<Self, CounterError> {
+    fn init(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS gate_calls (
                 id      INTEGER PRIMARY KEY AUTOINCREMENT,
