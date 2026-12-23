@@ -71,7 +71,8 @@ jobs:
   static-binary:
     # The static (musl) binaries a release attaches behave differently from
     # the glibc build (stack sizes, for one), so the documented commands and
-    # walkthroughs run on them too, on both architectures.
+    # walkthroughs run on them too, on both architectures. The macOS targets
+    # are the other two binaries a release attaches (for install.sh).
     name: static binary (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -80,13 +81,16 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --locked -p cloakpipe-cli -p cloakpipe-verify --target ${{ matrix.target }}
       - run: python3 tools/check_docs.py --bin target/${{ matrix.target }}/debug
 
