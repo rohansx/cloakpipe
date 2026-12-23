@@ -38,6 +38,8 @@ for line in sys.stdin:
     m = json.loads(line)
     if "id" not in m:
         continue
+    if m["method"] == "tools/call":
+        open("upstream-calls.txt", "a").write(m["params"]["name"] + "\n")
     r = {"initialize": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "u", "version": "1"}},
          "tools/list": {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in ("read_ticket", "send_email")]},
          "tools/call": {"content": [{"type": "text", "text": "ok"}]}}.get(m["method"], {})
@@ -435,6 +437,7 @@ fn a_running_stdio_gate_sees_a_changed_task_and_a_closed_session() {
 
     let recorded: Vec<Event> = entries(dir.path()).iter().map(|e| e.event).filter(|e| !matches!(e, Event::Call | Event::Outcome)).collect();
     assert_eq!(recorded, [Event::SessionOpen, Event::SessionUpdate, Event::SessionClose]);
+    a_pack_with_sessions_verifies(dir.path());
     // The upstream was never handed the token.
     assert_eq!(std::fs::read_to_string(dir.path().join("upstream-env.txt")).unwrap(), "None\n");
 }
@@ -517,6 +520,84 @@ fn a_stopped_session_says_why_and_the_next_one_is_not() {
     assert_eq!(reason(&g.call(&g.connect(&other), "read_ticket", read)), "allowed");
 }
 
+/// Export the ledger and verify the pack; then change a session member in
+/// it, which must not verify.
+fn a_pack_with_sessions_verifies(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = bin(dir).args(args).output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (code, out) = run(&["ledger", "export", "--out", "sessions.tar"]);
+    assert_eq!(code, Some(0), "{out}");
+    let (code, out) = run(&["verify", "sessions.tar"]);
+    assert_eq!(code, Some(0), "{out}");
+    let pack = std::fs::read(dir.join("sessions.tar")).unwrap();
+    for event in ["session.open", "session.update", "session.close"] {
+        assert!(pack.windows(event.len()).any(|w| w == event.as_bytes()), "{event} is not in the pack");
+    }
+    let id = b"\"session\":{\"";
+    let at = pack.windows(id.len()).position(|w| w == id).expect("an entry with a session") + id.len();
+    let quote = pack[at..].iter().position(|&b| b == b':').unwrap() + at + 2;
+    let mut forged = pack.clone();
+    forged[quote] = if forged[quote] == b'x' { b'y' } else { b'x' };
+    std::fs::write(dir.join("forged.tar"), forged).unwrap();
+    let (code, out) = run(&["verify", "forged.tar"]);
+    assert_eq!(code, Some(1), "{out}");
+}
+
+#[test]
+fn a_call_decided_is_sent_even_if_its_agent_hangs_up() {
+    let dir = setup();
+    let g = Gate::mcp(dir.path());
+    let (_, token) = g.open_task("t-1");
+    let mcp = g.connect(&token);
+    // Hold the budget's transaction, so the agent is gone before the decision.
+    let db = rusqlite::Connection::open(dir.path().join("home/state.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let body = tool_call(7, "read_ticket", json!({"ticket_id": "T"})).to_string();
+    let mut agent = std::net::TcpStream::connect(g.base.trim_start_matches("http://")).unwrap();
+    write!(
+        agent,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {LISTEN}\r\nMcp-Session-Id: {mcp}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    drop(agent);
+    std::thread::sleep(Duration::from_millis(500));
+    db.execute_batch("ROLLBACK").unwrap();
+    let recorded = || entries(dir.path()).iter().any(|e| e.event == Event::Call && e.forwarded);
+    let sent = || dir.path().join("upstream-calls.txt").exists();
+    for _ in 0..100 {
+        if recorded() && sent() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("recorded as forwarded: {}, sent: {}", recorded(), sent());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_file_others_can_read_draws_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = setup();
+    let chmod = |mode| {
+        for f in ["admin.key", "listen.token"] {
+            std::fs::set_permissions(dir.path().join(f), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    for (mode, warned) in [(0o644, true), (0o640, true), (0o600, false)] {
+        chmod(mode);
+        let g = Gate::mcp(dir.path());
+        for flag in ["--admin-key-file", "--listen-token-file"] {
+            let log = g.log();
+            let found = log.lines().filter(|l| l.contains("warning") && l.contains(flag) && l.contains("chmod 600")).count();
+            assert_eq!(found, usize::from(warned), "{mode:o} {flag}: {log}");
+        }
+    }
+}
+
 // ── start-up ────────────────────────────────────────────────────────────
 
 /// Run `mcp-proxy` with `args`, expected to refuse to start: its stderr.
@@ -571,6 +652,9 @@ fn a_gate_that_could_not_hold_an_agent_to_its_session_does_not_start() {
     // Nothing to hold agents to, or no way for them to say who they are.
     run(None, &[&up, &listen, &admin]);
     run(None, &[&up, &gated, &admin]);
+    // One vault would mask and unmask for every task.
+    assert!(run(None, &[&up, &gated, &listen, &admin, &["--transform", "pii"]]).contains("--transform"));
+    assert!(run(Some(&live), &[&up, &gated, &["--transform", "pii"]]).contains("--transform"));
     // A capture records one task.
     assert!(run(None, &[&up, &gated, &listen, &admin, &["--mode", "shadow", "--capture", "cap"]]).contains("--capture"));
 

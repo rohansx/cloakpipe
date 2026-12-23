@@ -451,6 +451,9 @@ fn with_sessions(a: &McpProxyArgs, gate: cloakpipe_mcp::ToolGate) -> Res<cloakpi
     if a.capture.is_some() {
         return Err(usage("--capture records one task: it cannot be combined with sessions"));
     }
+    if a.pii() {
+        return Err(usage("--transform pii cannot be combined with sessions yet: every task would share one vault, and could read another's values"));
+    }
     let store = session_store(a)?;
     let bound = match token {
         Some(token) => {
@@ -473,7 +476,7 @@ pub(crate) fn admin_from_args(a: &McpProxyArgs) -> Res<Option<(cloakpipe_mcp::ad
     let addr = address("--admin-listen", listen)?;
     let key = secret_file("--admin-key-file", key_file)?;
     if let Some(path) = &a.listen_token_file {
-        if secret_file("--listen-token-file", path)? == key {
+        if read(path)?.trim() == key {
             return Err(usage("the admin key and the listen token must differ: agents hold the listen token"));
         }
     }
@@ -582,6 +585,13 @@ fn secret_file(flag: &str, path: &Path) -> Res<String> {
     let secret = read(path)?.trim().to_string();
     if secret.is_empty() {
         return Err(usage(format_args!("{flag} {}: the file is empty", path.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            eprintln!("warning: {flag} {}: other users can read or change this secret; chmod 600 it", path.display());
+        }
     }
     Ok(secret)
 }
