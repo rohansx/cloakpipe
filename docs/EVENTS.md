@@ -26,7 +26,7 @@ changes it.
 | `shadow.finding` | shadow mode forwarded a call that enforce mode would have refused |
 | `side_effect.replayed` | a retry of a completed side effect was answered from the operations store |
 | `side_effect.unknown` | a forwarded side effect never got its reply: reconcile it |
-| `anchor.failed` | anchoring a ledger epoch failed (`reason` is `rfc3161` or `rekor`) |
+| `anchor.failed` | anchoring a ledger epoch failed (`reason` is `rfc3161`, `rekor` or `witness`), or the ledger witness refused it as contradicting its record (`witness_conflict`: [investigate](ANCHORING.md#a-witness)) |
 | `tool.drift` | an upstream tool no longer matches its pin in the tools lock, or changed during the session (`reason` is `tool_drift`): once when the gate finds it, then with each refused call |
 
 An expired approval receipt is a `decision.deny` with reason
@@ -93,7 +93,7 @@ cloakpipe mcp-proxy \
 |---|---|
 | `--events-log PATH` | append each event to PATH as one JSON line; an existing file is never truncated |
 | `--webhook URL` | POST each event to URL; repeatable |
-| `--webhook-secret-file FILE` | sign webhook payloads with this secret (one trailing newline is ignored) |
+| `--webhook-secret-file FILE` | sign webhook payloads, and `--witness` requests, with this secret (one trailing newline is ignored) |
 | `--webhook-format generic\|slack\|discord` | payload shape for every `--webhook` (default `generic`) |
 | `--otel-endpoint URL` | OTLP/HTTP collector base URL; spans go to `URL/v1/traces` |
 | `--otel` | use `$OTEL_EXPORTER_OTLP_ENDPOINT` as the endpoint |

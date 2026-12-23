@@ -6,7 +6,9 @@
 //! entries.jsonl                 decision entries, one per line, in seq order
 //! gate.pub.json                 {"keyid", "publicKey"} of the gate signing key
 //! manifests.json                the manifest and policy digests the entries name
-//! anchors/epoch-<n>.json        {"epoch": <epoch head>, "anchors": [<receipts>]}
+//! anchors/epoch-<n>.json        {"epoch": <epoch head>, "anchors": [<receipts>]}, and when
+//!                               a witness answered, "witness": <DSSE envelope> or
+//!                               "witness_conflict": <when it refused, RFC 3339>
 //! ```
 //!
 //! `pack.json` lists every other file with its `sha256:` digest, the seq
@@ -62,6 +64,8 @@ pub struct Pack {
     pub last_seq: Option<u64>,
     /// The epochs included.
     pub epochs: Vec<u64>,
+    /// The epochs among them the witness refused as contradicting its record.
+    pub witness_conflicts: Vec<u64>,
 }
 
 /// The path of epoch `n` in a pack.
@@ -141,7 +145,13 @@ pub fn export_pack(store: &LedgerStore, key: &GateKey, range: &PackRange, now: D
         ("manifests.json".into(), pretty(&manifests)),
     ];
     for ep in &included {
-        let body = json!({ "epoch": ep.head, "anchors": ep.anchors });
+        let mut body = json!({ "epoch": ep.head, "anchors": ep.anchors });
+        if let Some(w) = &ep.witness {
+            body["witness"] = w.clone();
+        }
+        if let Some(at) = &ep.witness_conflict {
+            body["witness_conflict"] = json!(at);
+        }
         files.push((epoch_file(ep.head.epoch), pretty(&body)));
     }
 
@@ -172,6 +182,7 @@ pub fn export_pack(store: &LedgerStore, key: &GateKey, range: &PackRange, now: D
         first_seq: entries.first().map(|e| e.seq),
         last_seq: entries.last().map(|e| e.seq),
         epochs: included.iter().map(|e| e.head.epoch).collect(),
+        witness_conflicts: included.iter().filter(|e| e.witness_conflict.is_some()).map(|e| e.head.epoch).collect(),
     })
 }
 

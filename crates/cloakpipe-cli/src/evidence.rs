@@ -13,10 +13,11 @@ use crate::release::EXIT_OK;
 use clap::{Args, Subcommand};
 use cloakpipe_anchor::anchor::rekor::{RekorClient, DEFAULT_REKOR_URL};
 use cloakpipe_anchor::anchor::rfc3161::{TsaClient, DEFAULT_TSA_URL};
-use cloakpipe_ledger::anchoring::{AnchorEvent, AnchorLoop, AnchorPolicy, Anchorer};
+use cloakpipe_ledger::anchoring::{AnchorEvent, AnchorLoop, AnchorPolicy, Anchorer, Witness};
 use cloakpipe_ledger::audit_pack::{export_pack, ExportError, PackRange};
 use cloakpipe_ledger::gate_key::KeyError;
 use cloakpipe_ledger::{GateKey, LedgerStore};
+use cloakpipe_mcp::witness::http_witness;
 use cloakpipe_mcp::DecisionLog;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -140,7 +141,17 @@ pub struct AnchoringArgs {
     /// Do not log epochs to Rekor
     #[arg(long = "no-rekor")]
     pub no_rekor: bool,
+    /// Have a witness countersign every epoch: POST <URL>/witness, signed
+    /// with --webhook-secret-file, digests and counts only. URL is this
+    /// gate's address, e.g. https://<api>/v1/gates/<gate id>. Alone, it seals
+    /// an epoch every 10 minutes and uses no TSA or Rekor. A witness that is
+    /// down never delays or changes a decision.
+    #[arg(long = "witness", value_name = "URL")]
+    pub witness: Option<String>,
 }
+
+/// How often `--witness` alone seals an epoch.
+const WITNESS_INTERVAL: Duration = Duration::from_secs(600);
 
 /// `30s`, `10m`, `1h`, `2d`, or plain seconds.
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
@@ -171,13 +182,32 @@ impl AnchoringArgs {
             || self.rekor.is_some()
             || self.rekor_key.is_some()
             || self.no_rekor
+            || self.witness.is_some()
+    }
+
+    /// `--witness` as given alone: epochs sealed for it, and no anchor the
+    /// operator did not ask for (Rekor entries are public).
+    fn witness_alone(&self) -> bool {
+        self.witness.is_some() && !Self { witness: None, ..self.clone() }.any()
+    }
+
+    /// The witness `--witness` names, asked with the webhook secret.
+    fn witness(&self, secret: Option<&Path>) -> Res<Option<Witness>> {
+        let Some(url) = &self.witness else { return Ok(None) };
+        let url = crate::events::endpoint("--witness", url, "/witness")?;
+        let secret = secret.ok_or_else(|| usage("--witness needs --webhook-secret-file (it signs the requests)"))?;
+        Ok(Some(http_witness(url.into(), crate::events::read_secret(secret)?)))
     }
 
     /// The anchoring the flags ask for, checked and with its trust inputs
     /// loaded; `None` when anchoring is off.
-    pub fn configure(&self, ledger: &LedgerArgs) -> Res<Option<(Anchorer, AnchorPolicy)>> {
+    pub fn configure(&self, ledger: &LedgerArgs, webhook_secret: Option<&Path>) -> Res<Option<(Anchorer, AnchorPolicy)>> {
         if !self.any() {
             return Ok(None);
+        }
+        if self.witness_alone() {
+            let flags = Self { anchor_interval: Some(WITNESS_INTERVAL), no_tsa: true, no_rekor: true, ..self.clone() };
+            return flags.configure(ledger, webhook_secret);
         }
         if self.anchor_every.is_none() && self.anchor_interval.is_none() {
             return Err(usage("anchoring flags need --anchor-every N and/or --anchor-interval DURATION (when to anchor)"));
@@ -185,12 +215,13 @@ impl AnchoringArgs {
         if self.anchor_every == Some(0) {
             return Err(usage("--anchor-every must be at least 1"));
         }
-        if self.no_tsa && self.no_rekor {
+        if self.no_tsa && self.no_rekor && self.witness.is_none() {
             return Err(usage("--no-tsa and --no-rekor leave nothing to anchor with"));
         }
         if ledger.no_ledger {
             return Err(usage("anchoring needs the decision ledger: drop --no-ledger"));
         }
+        let witness = self.witness(webhook_secret)?;
         let read = |p: &Path| std::fs::read(p).map_err(|e| usage(format_args!("cannot read {}: {e}", p.display())));
         let tsa = if self.no_tsa {
             None
@@ -213,7 +244,12 @@ impl AnchoringArgs {
             Some(RekorClient::new(self.rekor.as_deref().unwrap_or(DEFAULT_REKOR_URL), key))
         };
         let policy = AnchorPolicy { every: self.anchor_every, interval: self.anchor_interval, retry: Duration::from_secs(30) };
-        Ok(Some((Anchorer::new(tsa, rekor), policy)))
+        let anchorer = Anchorer::new(tsa, rekor);
+        let anchorer = match witness {
+            Some(w) => anchorer.with_witness(w),
+            None => anchorer,
+        };
+        Ok(Some((anchorer, policy)))
     }
 }
 
@@ -345,7 +381,7 @@ fn export(a: &ExportArgs) -> Res<i32> {
         e => usage(format_args!("{}: {e}", path.display())),
     })?;
     std::fs::write(&a.out, &pack.tar).map_err(|e| usage(format_args!("cannot write {}: {e}", a.out.display())))?;
-    let out = serde_json::json!({
+    let mut out = serde_json::json!({
         "outcome": "exported",
         "out": a.out.display().to_string(),
         "entries": pack.entries,
@@ -354,6 +390,13 @@ fn export(a: &ExportArgs) -> Res<i32> {
         "epochs": pack.epochs,
         "signer": key.keyid(),
     });
+    if !pack.witness_conflicts.is_empty() {
+        eprintln!(
+            "warning: the witness refused epoch(s) {:?}: it had countersigned a different history. The pack says so and does not verify.",
+            pack.witness_conflicts
+        );
+        out["witness_conflicts"] = serde_json::json!(pack.witness_conflicts);
+    }
     println!("{out}");
     Ok(EXIT_OK)
 }

@@ -40,11 +40,10 @@ fn env() -> Env {
 impl Env {
     fn trust(&self) -> PackTrust {
         PackTrust {
-            gate_keys: vec![],
             tsa_roots: Some(TrustedRoots::from_pem(&self.tsa.root_pem()).unwrap()),
             rekor_key: Some(RekorKey::from_pem(&self.rekor.key_pem()).unwrap()),
             clock_skew_secs: 60,
-            require_anchors: false,
+            ..Default::default()
         }
     }
 
@@ -313,4 +312,128 @@ fn the_standalone_verifier_accepts_the_tar() {
     let bad = write(d, "bad.tar", &resigned(&e.pack(), |fs| fs.retain(|(n, _)| n != "anchors/epoch-00000000.json")));
     let out = Command::new(bin()).args(["pack", &bad, "--tsa-root", &root, "--rekor-key", &rekor]).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+const WITNESS: [u8; 32] = [21; 32];
+
+fn witness_public() -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(&WITNESS).verifying_key().to_bytes()
+}
+
+/// What a witness holding `seed` signs about `head`, after `edit`.
+fn countersign(head: &Value, seed: [u8; 32], edit: impl Fn(&mut Value)) -> Value {
+    use base64::prelude::*;
+    let mut statement = Value::Object(cloakpipe_verify::witness::claims(head).unwrap());
+    statement["type"] = "cloakpipe.witness/v1".into();
+    statement["witnessed_at"] = chrono::Utc::now().to_rfc3339().into();
+    edit(&mut statement);
+    let payload = statement.to_string().into_bytes();
+    let kind = "application/vnd.in-toto+json";
+    let mut message = format!("DSSEv1 {} {kind} {} ", kind.len(), payload.len()).into_bytes();
+    message.extend_from_slice(&payload);
+    let sig = ed25519_dalek::SigningKey::from_bytes(&seed).sign(&message);
+    serde_json::json!({
+        "payloadType": kind,
+        "payload": BASE64_STANDARD.encode(&payload),
+        "signatures": [{ "keyid": "x", "sig": BASE64_STANDARD.encode(sig.to_bytes()) }],
+    })
+}
+
+/// Edit the body of every epoch file, re-signing the pack.
+fn with_epochs(tar: &[u8], edit: impl Fn(u64, &mut Value)) -> Vec<u8> {
+    resigned(tar, |fs| {
+        for (name, data) in fs.iter_mut().filter(|(n, _)| n.starts_with("anchors/")) {
+            let mut body: Value = serde_json::from_slice(data).unwrap();
+            let n = body["epoch"]["epoch"].as_u64().unwrap_or_else(|| panic!("{name}"));
+            edit(n, &mut body);
+            *data = serde_json::to_vec(&body).unwrap();
+        }
+    })
+}
+
+#[test]
+fn countersignatures_are_checked_with_the_witness_key() {
+    let e = honest();
+    let plain = e.pack();
+    let trust = PackTrust { witness_keys: vec![[0; 32], witness_public()], ..e.trust() };
+    let strict = PackTrust { require_witness: true, ..trust.clone() };
+    let all = with_epochs(&plain, |_, b| b["witness"] = countersign(&b["epoch"], WITNESS, |_| {}));
+    let r = verify_pack(&all, &strict);
+    assert!(r.ok() && r.render().contains("witness: 2/2 epochs countersigned\n"), "{}", r.render());
+
+    // Without the key the verdict is what it was, and the report says so.
+    let r = verify_pack(&all, &e.trust());
+    assert!(r.ok() && r.render().contains("2 epoch(s) countersigned, not checked"), "{}", r.render());
+    assert!(!verify_pack(&plain, &e.trust()).render().contains("witness"));
+
+    // An epoch without one is named, and fails only when one is required.
+    let one = with_epochs(&plain, |n, b| {
+        if n == 0 {
+            b["witness"] = countersign(&b["epoch"], WITNESS, |_| {});
+        }
+    });
+    let r = verify_pack(&one, &trust);
+    assert!(r.ok() && r.render().contains("witness: 1/2 epochs countersigned, without one: epoch 1\n"), "{}", r.render());
+    let r = verify_pack(&one, &strict);
+    assert!(!r.ok() && r.render().contains("(--require-witness)"), "{}", r.render());
+}
+
+#[test]
+fn a_countersignature_must_be_the_witness_own_and_of_this_epoch() {
+    let e = honest();
+    let trust = PackTrust { witness_keys: vec![witness_public()], ..e.trust() };
+    let check = |says: &str, seed: [u8; 32], edit: &dyn Fn(&mut Value)| {
+        let r = verify_pack(&with_epochs(&e.pack(), |_, b| b["witness"] = countersign(&b["epoch"], seed, edit)), &trust);
+        assert!(!r.ok() && r.render().contains(says), "{says}: {}", r.render());
+    };
+    check("no signature by a trusted witness key", [22; 32], &|_| {});
+    check("epoch_digest is not this epoch's", WITNESS, &|s| s["epoch_digest"] = format!("sha256:{}", "0".repeat(64)).into());
+    check("prev_epoch_digest is not this epoch's", WITNESS, &|s| {
+        s.as_object_mut().unwrap().remove("prev_epoch_digest");
+    });
+    check("entries is not this epoch's", WITNESS, &|s| s["entries"] = 1.into());
+    check("ledger_key_id is not this epoch's", WITNESS, &|s| s["ledger_key_id"] = "ed25519:0".into());
+    check("not a cloakpipe.witness/v1", WITNESS, &|s| s["type"] = "other".into());
+    check("after its anchor (witness at 2020-01-01", WITNESS, &|s| s["witnessed_at"] = "2020-01-01T00:00:00Z".into());
+    // Not an envelope at all.
+    let r = verify_pack(&with_epochs(&e.pack(), |_, b| b["witness"] = "x".into()), &trust);
+    assert!(!r.ok(), "{}", r.render());
+    // The gate vouching for itself.
+    let own = PackTrust { witness_keys: vec![e.key.public_key()], ..e.trust() };
+    let r = verify_pack(&with_epochs(&e.pack(), |_, b| b["witness"] = countersign(&b["epoch"], SEED, |_| {})), &own);
+    assert!(!r.ok() && r.render().contains("the gate's own key"), "{}", r.render());
+}
+
+#[test]
+fn an_epoch_the_witness_refused_fails_without_its_key_too() {
+    let e = honest();
+    let r = verify_pack(&with_epochs(&e.pack(), |_, b| b["witness_conflict"] = "2026-12-01T00:00:00Z".into()), &e.trust());
+    assert!(!r.ok() && r.render().contains("the witness refused it at 2026-12-01"), "{}", r.render());
+}
+
+#[test]
+fn a_countersignature_dates_an_epoch_without_other_anchors() {
+    let e = honest();
+    let pack = with_epochs(&e.pack(), |_, b| {
+        b["anchors"] = serde_json::json!([]);
+        b["witness"] = countersign(&b["epoch"], WITNESS, |_| {});
+    });
+    let r = verify_pack(&pack, &PackTrust { witness_keys: vec![witness_public()], ..e.trust() });
+    assert!(r.ok(), "{}", r.render());
+    let r = verify_pack(&pack, &e.trust());
+    assert!(!r.ok() && r.render().contains("epoch 0 is not anchored"), "{}", r.render());
+}
+
+#[test]
+fn witness_keys_are_read_from_a_key_file_or_the_published_list() {
+    use cloakpipe_verify::witness::keys_from_json;
+    let (a, b) = ("11".repeat(32), "22".repeat(32));
+    assert_eq!(keys_from_json(&format!(r#"{{"publicKey":"{a}","privateKey":"never read"}}"#)).unwrap(), [[0x11; 32]]);
+    let list = format!(
+        r#"{{"keys":[{{"key_id":"x","public_key":"{a}","status":"active"}},{{"public_key":"{b}","status":"retired"}},{{"public_key":"{b}","status":"revoked"}}]}}"#
+    );
+    assert_eq!(keys_from_json(&list).unwrap(), [[0x11; 32], [0x22; 32]]);
+    for bad in ["", "{}", r#"{"keys":[]}"#, r#"{"publicKey":"11"}"#] {
+        assert!(keys_from_json(bad).is_err(), "{bad}");
+    }
 }

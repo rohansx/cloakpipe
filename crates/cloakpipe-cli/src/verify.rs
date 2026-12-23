@@ -35,6 +35,14 @@ pub struct VerifyArgs {
     /// Also fail when entries after the last epoch are not anchored yet
     #[arg(long = "require-anchors")]
     pub require_anchors: bool,
+    /// Public key(s) of the ledger witness (repeatable): the list it
+    /// publishes at /.well-known/cloakpipe-witness.json, or a key file.
+    /// Checks the epochs' countersignatures and lists epochs without one.
+    #[arg(long = "witness-key", value_name = "FILE")]
+    pub witness_keys: Vec<PathBuf>,
+    /// Also fail when an epoch is not countersigned by the witness
+    #[arg(long = "require-witness", requires = "witness_keys")]
+    pub require_witness: bool,
 }
 
 /// A gate public key: 64 hex chars, or a key file whose `publicKey` is
@@ -65,6 +73,11 @@ fn verify(a: VerifyArgs) -> Res<i32> {
     trust.gate_keys = a.keys.iter().map(|k| gate_key(k)).collect::<Res<_>>()?;
     trust.clock_skew_secs = a.clock_skew_secs;
     trust.require_anchors = a.require_anchors;
+    for p in &a.witness_keys {
+        let keys = cloakpipe_verify::witness::keys_from_json(&read(p)?);
+        trust.witness_keys.extend(keys.map_err(|e| usage(format_args!("--witness-key {}: {e}", p.display())))?);
+    }
+    trust.require_witness = a.require_witness;
     let report = verify_pack(&bytes(&a.pack)?, &trust);
     print!("{}", report.render());
     Ok(if report.ok() { EXIT_OK } else { EXIT_INVALID })

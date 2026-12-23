@@ -8,6 +8,7 @@
 //! - [`operations`]: the durable state of side-effecting calls.
 //! - [`session`]: the task a call is decided against.
 //! - [`events`]: what a decision tells the outside world, and its sinks.
+//! - [`witness`]: asks another party to countersign the ledger's epochs.
 //!
 //! The transports are in `cloakpipe-mcp`, whose interceptor calls the gate,
 //! writes the decision ledger and forwards the call. This crate must not
@@ -18,6 +19,7 @@ pub mod events;
 pub mod gate;
 pub mod operations;
 pub mod session;
+pub mod witness;
 
 pub use cloakpipe_policy::Counters;
 pub use gate::{ApprovalRequest, ApprovedCall, Authorization, Charge, Denial, GateConfigError, GateMode, OperationKey, ToolGate};

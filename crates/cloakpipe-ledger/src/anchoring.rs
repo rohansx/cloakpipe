@@ -9,6 +9,12 @@
 //! the ledger database. [`AnchorLoop`] runs a scheduler on its own thread
 //! with its own database connection, so the gate never waits for an
 //! anchor. Every failure is reported as an `anchor.failed` line.
+//!
+//! With a witness ([`Anchorer::with_witness`]) the same thread also has each
+//! epoch countersigned by another party, after its anchors. A witness that
+//! fails is asked again later and later (up to [`WITNESS_MAX_RETRY`]); one
+//! that refuses an epoch as contradicting its own record is reported as
+//! `witness.conflict`, and that is stored with the epoch.
 
 use cloakpipe_anchor::anchor::rekor::RekorClient;
 use cloakpipe_anchor::anchor::rfc3161::TsaClient;
@@ -23,17 +29,49 @@ use crate::epoch::{receipt_kind, EpochHead, StoredEpoch};
 use crate::gate_key::GateKey;
 use crate::store::{LedgerStore, StoreError};
 
-/// The authorities an epoch is anchored with.
+/// What a witness answered about one epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WitnessReply {
+    /// Its countersignature: a DSSE envelope over `cloakpipe.witness/v1`.
+    Signed(serde_json::Value),
+    /// It has countersigned an epoch this one contradicts.
+    Conflict,
+    /// It does not witness ledgers; not asked again in this run.
+    Unsupported,
+    /// No answer this time.
+    Failed(String),
+}
+
+/// Asks a witness about one epoch. Called on the scheduler's thread, so it
+/// may block, for a bounded time.
+pub type Witness = Box<dyn FnMut(&EpochHead) -> WitnessReply + Send>;
+
+/// The longest wait before a failing witness is asked again.
+pub const WITNESS_MAX_RETRY: Duration = Duration::from_secs(3600);
+/// Epochs witnessed in one go, for how long at most, and the pause before
+/// the next ones of a backlog: anchoring gets its turn, and a witness that
+/// limits requests per minute is not flooded.
+const WITNESS_BATCH: usize = 20;
+const WITNESS_BUDGET: Duration = Duration::from_secs(10);
+const WITNESS_PAUSE: Duration = Duration::from_secs(15);
+
+/// The authorities an epoch is anchored with, and its witness.
 pub struct Anchorer {
     tsa: Option<TsaClient>,
     rekor: Option<RekorClient>,
+    witness: Option<Witness>,
 }
 
 impl Anchorer {
-    /// At least one of the two should be set; with neither, nothing is
-    /// ever anchored.
+    /// With neither, epochs are sealed but not anchored (a witness may
+    /// still countersign them).
     pub fn new(tsa: Option<TsaClient>, rekor: Option<RekorClient>) -> Self {
-        Self { tsa, rekor }
+        Self { tsa, rekor, witness: None }
+    }
+
+    /// Also have every epoch countersigned by `witness`.
+    pub fn with_witness(self, witness: Witness) -> Self {
+        Self { witness: Some(witness), ..self }
     }
 
     /// The anchor kinds configured, sorted.
@@ -92,7 +130,15 @@ pub struct AnchorPolicy {
 pub enum AnchorEvent {
     Sealed { epoch: u64, first_seq: u64, last_seq: u64 },
     Anchored { epoch: u64, first_seq: u64, last_seq: u64, kinds: Vec<&'static str> },
+    /// `kind`: the anchor kind, or `witness`.
     Failed { epoch: u64, first_seq: u64, last_seq: u64, kind: &'static str, error: String },
+    Witnessed { epoch: u64, first_seq: u64, last_seq: u64 },
+    /// The witness holds a countersignature this epoch contradicts: the
+    /// ledger was rewritten, restored from an old copy, or its key is used
+    /// by another gate.
+    WitnessConflict { epoch: u64, first_seq: u64, last_seq: u64 },
+    /// The witness does not support witnessing.
+    WitnessUnsupported,
 }
 
 impl fmt::Display for AnchorEvent {
@@ -108,6 +154,19 @@ impl fmt::Display for AnchorEvent {
             AnchorEvent::Failed { epoch, first_seq, last_seq, kind, error } => {
                 write!(f, "anchor.failed epoch={epoch} seq={first_seq}..{last_seq} anchor={kind} error={error}")
             }
+            AnchorEvent::Witnessed { epoch, first_seq, last_seq } => {
+                write!(f, "witness.ok epoch={epoch} seq={first_seq}..{last_seq}")
+            }
+            AnchorEvent::WitnessConflict { epoch, first_seq, last_seq } => {
+                write!(
+                    f,
+                    "ERROR: witness.conflict epoch={epoch} seq={first_seq}..{last_seq}: the witness has countersigned a different history of this ledger. \
+                     The ledger was rewritten or restored from an old copy, or another gate uses its key. Recorded in the ledger and its exports."
+                )
+            }
+            AnchorEvent::WitnessUnsupported => {
+                write!(f, "witness.unsupported: the server does not witness ledgers (HTTP 404); not asked again in this run")
+            }
         }
     }
 }
@@ -121,12 +180,15 @@ pub struct AnchorScheduler {
     last_seal: Instant,
     /// Epoch -> when an anchor for it last failed.
     failed_at: HashMap<u64, Instant>,
+    /// When the witness may be asked again, and its failures in a row.
+    witness_after: Option<Instant>,
+    witness_failures: u32,
 }
 
 impl AnchorScheduler {
     /// `started` is when the interval starts counting.
     pub fn new(store: LedgerStore, key: GateKey, anchorer: Anchorer, policy: AnchorPolicy, started: Instant) -> Self {
-        Self { store, key, anchorer, policy, last_seal: started, failed_at: HashMap::new() }
+        Self { store, key, anchorer, policy, last_seal: started, failed_at: HashMap::new(), witness_after: None, witness_failures: 0 }
     }
 
     /// Seal if due, then anchor every epoch missing an anchor whose retry
@@ -141,6 +203,7 @@ impl AnchorScheduler {
             self.seal(now, &mut events)?;
         }
         self.anchor_pending(Some(now), &mut events)?;
+        self.witness_pending(Some(now), &mut events)?;
         Ok(events)
     }
 
@@ -153,6 +216,7 @@ impl AnchorScheduler {
             self.seal(now, &mut events)?;
         }
         self.anchor_pending(None, &mut events)?;
+        self.witness_pending(None, &mut events)?;
         Ok(events)
     }
 
@@ -218,6 +282,61 @@ impl AnchorScheduler {
             }
         }
         Ok(())
+    }
+
+    /// Ask the witness about the epochs it has not answered for, oldest
+    /// first, stopping at the first failure. `now: None` ignores retry times.
+    fn witness_pending(&mut self, now: Option<Instant>, events: &mut Vec<AnchorEvent>) -> Result<(), StoreError> {
+        let Some(witness) = self.anchorer.witness.as_mut() else { return Ok(()) };
+        let waiting = matches!((now, self.witness_after), (Some(now), Some(after)) if now < after);
+        let heads = if waiting { Vec::new() } else { self.store.unwitnessed_epochs(WITNESS_BATCH)? };
+        let started = Instant::now();
+        let mut pause = (heads.len() == WITNESS_BATCH).then_some(WITNESS_PAUSE);
+        for h in heads {
+            if started.elapsed() > WITNESS_BUDGET {
+                pause = Some(WITNESS_PAUSE);
+                break;
+            }
+            let (epoch, first_seq, last_seq) = (h.epoch, h.first_seq, h.last_seq);
+            match checked(witness(&h), &h) {
+                WitnessReply::Signed(envelope) => {
+                    self.store.set_epoch_witness(epoch, Ok(&envelope))?;
+                    events.push(AnchorEvent::Witnessed { epoch, first_seq, last_seq });
+                }
+                WitnessReply::Conflict => {
+                    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    self.store.set_epoch_witness(epoch, Err(at))?;
+                    events.push(AnchorEvent::WitnessConflict { epoch, first_seq, last_seq });
+                }
+                WitnessReply::Unsupported => {
+                    events.push(AnchorEvent::WitnessUnsupported);
+                    self.anchorer.witness = None;
+                    return Ok(());
+                }
+                WitnessReply::Failed(error) => {
+                    pause = Some(self.policy.retry.saturating_mul(1 << self.witness_failures.min(16)).min(WITNESS_MAX_RETRY));
+                    self.witness_failures += 1;
+                    events.push(AnchorEvent::Failed { epoch, first_seq, last_seq, kind: "witness", error });
+                    break;
+                }
+            }
+            self.witness_failures = 0;
+        }
+        if !waiting {
+            self.witness_after = pause.map(|p| now.unwrap_or(started) + p);
+        }
+        Ok(())
+    }
+}
+
+/// A countersignature is kept only if it is about `head`. Its signature is
+/// for the auditor to check, who brings the witness's key.
+fn checked(reply: WitnessReply, head: &EpochHead) -> WitnessReply {
+    let WitnessReply::Signed(envelope) = reply else { return reply };
+    let head = serde_json::to_value(head).expect("an epoch serializes");
+    match cloakpipe_verify::witness::check_statement(&envelope, &head) {
+        Ok(_) => WitnessReply::Signed(envelope),
+        Err(e) => WitnessReply::Failed(format!("the reply does not countersign this epoch: {e}")),
     }
 }
 

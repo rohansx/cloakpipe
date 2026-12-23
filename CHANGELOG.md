@@ -31,6 +31,13 @@ may contain breaking changes; these are marked **Breaking**.
   gate. It prints no arguments, paths or credential values. `--json` prints a
   `cloakpipe.inventory/v1`, and `--report URL --token-file FILE` uploads it;
   nothing is sent without it ([docs/DISCOVER.md](docs/DISCOVER.md)).
+- Ledger witness: `mcp-proxy --witness URL` has another party countersign each
+  epoch of the decision ledger, so a rewritten ledger is noticed. It gets
+  digests and counts only, and never delays a decision. A witness that holds a
+  different history is reported as `witness.conflict`, recorded and exported.
+  `cloakpipe verify --witness-key FILE [--require-witness]` checks the
+  countersignatures. Without the flag, ledgers and exports are unchanged
+  ([docs/ANCHORING.md](docs/ANCHORING.md#a-witness)).
 
 ### Changed
 

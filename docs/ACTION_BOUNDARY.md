@@ -692,3 +692,7 @@ rekor.sigstore.dev key). It reports as **gaps** a missing epoch number,
 entries no epoch covers before or between epochs, and an epoch with no
 anchor. Entries after the last epoch are listed as `unanchored` and fail
 only with `--require-anchors`. Any failure or gap exits 1.
+
+With `--witness URL` another party countersigns each epoch, so that the
+operator cannot replace the ledger with a rewritten one unnoticed; `verify
+--witness-key FILE` checks it ([ANCHORING.md](ANCHORING.md#a-witness)).

@@ -742,6 +742,7 @@ name = "cloakpipe-ledger"
 version = "0.16.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "chrono",
  "cloakpipe-anchor",
  "cloakpipe-verify",
