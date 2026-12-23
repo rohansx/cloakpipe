@@ -138,3 +138,98 @@ fn side_effect_manifests_are_refused_at_start() {
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("side_effect"));
 }
+
+#[test]
+fn first_run_creates_the_home_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("not/yet/there");
+    let o = hook(&home, &[], &event("Bash", json!({ "command": "ls" })));
+    assert!(o.status.success() && o.stdout.is_empty(), "{o:?}");
+}
+
+/// Claude Code runs parallel tool calls as parallel hook processes: the
+/// first ones also create the key, the ledger and the state database.
+#[test]
+fn concurrent_hooks_share_one_budget_and_one_chain() {
+    for round in 0..3 {
+        let home = tempfile::tempdir().unwrap();
+        let m = custom(
+            home.path(),
+            "  Bash:\n    args:\n      command: { type: string, required: true }\n",
+            "permit (principal, action, resource);\n@id(\"budget\")\nforbid (principal, action == Action::\"Bash\", resource) when { context.counters.Bash_1h >= 5 };\n",
+        );
+        let h = home.path().join("cp");
+        let outs: Vec<Output> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..24)
+                .map(|i| {
+                    let (h, m) = (&h, &m);
+                    s.spawn(move || hook_with(h, m, &event("Bash", json!({ "command": format!("echo {i}") }))))
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        assert!(outs.iter().all(|o| o.status.success()), "round {round}: {outs:?}");
+        assert_eq!(outs.iter().filter(|o| o.stdout.is_empty()).count(), 5, "round {round}: the budget is exact");
+
+        let pack = home.path().join("pack.tar");
+        let bin = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_cloakpipe")).args(args).env("CLOAKPIPE_HOME", &h).output().unwrap();
+        assert!(bin(&["ledger", "export", "--out", pack.to_str().unwrap()]).status.success());
+        let v = bin(&["verify", pack.to_str().unwrap()]);
+        let text = String::from_utf8_lossy(&v.stdout);
+        assert!(v.status.success() && text.contains("entries: 24") && text.contains("denials: 19"), "{text}");
+    }
+}
+
+/// Exit codes other than 0 and 2 let the call through, so a denial that
+/// cannot be printed must still be a 2, not a panic's 101.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_denial_that_cannot_be_printed_still_blocks() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cloakpipe"))
+        .args(["hook", "--manifest", MANIFEST])
+        .env("CLOAKPIPE_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(event("Read", json!({ "file_path": "/repo/.env" })).as_bytes()).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(2));
+}
+
+#[test]
+fn broken_state_or_ledger_blocks_in_both_modes_without_printing_arguments() {
+    let secret = "hunter2-do-not-print";
+    let e = event("Bash", json!({ "command": secret }));
+    let printed = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    for file in ["state.db", "ledger.db", "gate.key"] {
+        for mode in ["enforce", "shadow"] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join(file), "garbage, not a database or a key ".repeat(64)).unwrap();
+            let o = hook(home.path(), &["--mode", mode], &e);
+            assert_eq!(o.status.code(), Some(2), "{file} {mode}: {o:?}");
+            assert!(!printed(&o).contains(secret), "{o:?}");
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let truncated = hook(home.path(), &[], &e[..e.len() - 3]);
+    assert_eq!(truncated.status.code(), Some(2));
+    assert!(!printed(&truncated).contains(secret), "{truncated:?}");
+}
+
+/// The example's rules match paths as text; Claude Code normalises them.
+#[test]
+fn example_policy_cannot_be_sidestepped_by_spelling() {
+    let home = tempfile::tempdir().unwrap();
+    for p in ["/repo/.env/.", "/repo/.env/", "/repo/.env/../.env/.", "/repo//x", "/home/u/.kube/config", "/home/u/keys/id_ecdsa"] {
+        assert!(denied(&hook(home.path(), &[], &event("Read", json!({ "file_path": p })))).is_some(), "{p}");
+    }
+    for c in ["git push -f", "git push origin main -f", "git push -f origin main"] {
+        assert!(denied(&hook(home.path(), &[], &event("Bash", json!({ "command": c })))).is_some(), "{c}");
+    }
+    for p in ["/repo/.github/workflows/ci.yml", "/repo/..hidden", "/repo/a b.txt"] {
+        assert!(hook(home.path(), &[], &event("Read", json!({ "file_path": p }))).stdout.is_empty(), "{p}");
+    }
+    assert!(hook(home.path(), &[], &event("Bash", json!({ "command": "git push origin fix-foo" }))).stdout.is_empty());
+}

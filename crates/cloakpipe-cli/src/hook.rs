@@ -7,18 +7,29 @@
 //! counters and signed decision ledger as `mcp-proxy` decide it. A refused
 //! call is denied with the reason, which the model sees; an allowed call
 //! prints nothing and goes on to Claude Code's own permission rules (the
-//! hook never approves on the user's behalf). Any error exits 2, which
-//! Claude Code treats as a block: the hook fails closed.
+//! hook never approves on the user's behalf). Any error, a panic included,
+//! exits 2, which Claude Code treats as a block: the hook fails closed.
+//! (Any other non-zero code would let the call through.)
+//!
+//! Parallel tool calls are parallel hook processes on one state database
+//! and one ledger. A lock file beside the state database makes "check the
+//! counters, then count this call" one step, so a budget is not overrun.
 
-use crate::evidence::{cloakpipe_home, LedgerArgs};
+use crate::evidence::LedgerArgs;
 use crate::keys::{usage, Res};
 use crate::manifest::load_v1;
 use clap::Args;
 use cloakpipe_ledger::{Decision, DecisionDraft, Mode};
 use cloakpipe_mcp::{GateMode, ToolGate};
 use serde_json::{json, Value};
-use std::io::Read;
-use std::path::PathBuf;
+use std::fs::{File, TryLockError};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How long to wait for other hooks' counter checks. By default Claude Code
+/// lets a call through when its hook times out, so this must end well before.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Args)]
 pub struct HookArgs {
@@ -43,11 +54,14 @@ pub struct HookArgs {
 }
 
 pub fn run(a: HookArgs) -> i32 {
-    match run_inner(&a) {
-        Ok(()) => 0,
+    // A panic message could quote an argument, and a panic's exit code (101)
+    // would let the call through.
+    std::panic::set_hook(Box::new(|_| eprintln!("error: internal error")));
+    match std::panic::catch_unwind(|| run_inner(&a)) {
+        Ok(Ok(())) => 0,
         // The error is already on stderr. Exit 2 blocks the call, and Claude
         // Code shows stderr to the model.
-        Err(_) => {
+        _ => {
             eprintln!("cloakpipe hook: the call is blocked");
             2
         }
@@ -63,7 +77,8 @@ fn run_inner(a: &HookArgs) -> Res<()> {
         return Ok(());
     }
     let args = call.get("tool_input").filter(|v| !v.is_null());
-    let gate = gate(a)?;
+    let (gate, lock) = gate(a)?;
+    // Read under the lock, so no call counted before this one is later than it.
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let verdict = gate.check(tool, args, &now);
     // Count every call that will run, for the policy's `<tool>_1h` counters.
@@ -71,6 +86,7 @@ fn run_inner(a: &HookArgs) -> Res<()> {
     if verdict.is_ok() || a.mode == "shadow" {
         gate.record_forwarded(tool, &now).map_err(|d| usage(format_args!("call counters: {}", d.code())))?;
     }
+    drop(lock);
 
     let release = gate.release().to_string();
     let draft = DecisionDraft {
@@ -100,12 +116,15 @@ fn run_inner(a: &HookArgs) -> Res<()> {
             reason.push_str(&format!(" (policy {})", ps.join(", ")));
         }
         let out = json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } });
-        println!("{out}");
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "{out}").and_then(|()| stdout.flush()).map_err(|e| usage(format_args!("stdout: {e}")))?;
     }
     Ok(())
 }
 
-fn gate(a: &HookArgs) -> Res<ToolGate> {
+/// The gate and, when its policy reads counters, the lock that must be held
+/// until the call is counted.
+fn gate(a: &HookArgs) -> Res<(ToolGate, Option<File>)> {
     let manifest = load_v1(&a.manifest)?;
     // side_effect needs an operations store and a task context the hook has
     // not got: every such call would be refused. Say so instead.
@@ -117,15 +136,30 @@ fn gate(a: &HookArgs) -> Res<ToolGate> {
     }
     let mode = if a.mode == "shadow" { GateMode::Shadow } else { GateMode::Enforce };
     let mut gate = ToolGate::from_manifest(mode, &manifest);
+    let mut held = None;
     if gate.has_policy() {
-        let path = match a.state_db.clone().or_else(|| std::env::var_os("CLOAKPIPE_STATE_DB").filter(|v| !v.is_empty()).map(PathBuf::from)) {
-            Some(p) => p,
-            None => cloakpipe_home()?.join("state.db"),
-        };
+        let path = crate::gate::state_db(a.state_db.as_ref())?;
+        held = Some(lock(&path)?);
         let counters = cloakpipe_mcp::Counters::open(&path).map_err(|e| usage(format_args!("--state-db {}: {e}", path.display())))?;
         gate = gate.with_policy(counters).map_err(usage)?;
     }
     // No `ready()`: its only other check is the operations store, and
     // side_effect manifests are refused above.
-    Ok(gate)
+    Ok((gate, held))
+}
+
+/// Take the lock file beside the state database, released when dropped.
+fn lock(state_db: &Path) -> Res<File> {
+    let mut path = state_db.as_os_str().to_owned();
+    path.push(".lock");
+    let fail = |e: &dyn std::fmt::Display| usage(format_args!("{}: {e}", Path::new(&path).display()));
+    let file = File::options().create(true).append(true).open(&path).map_err(|e| fail(&e))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => return Err(fail(&e)),
+        }
+    }
 }

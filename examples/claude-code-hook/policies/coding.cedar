@@ -18,22 +18,28 @@ when {
   resource.args.file_path like "*/.ssh/*" ||
   resource.args.file_path like "*id_rsa*" ||
   resource.args.file_path like "*id_ed25519*" ||
+  resource.args.file_path like "*id_ecdsa*" ||
   resource.args.file_path like "*.pem" ||
   resource.args.file_path like "*.key" ||
+  resource.args.file_path like "*.p12" ||
   resource.args.file_path like "*/.aws/*" ||
+  resource.args.file_path like "*/.kube/config" ||
+  resource.args.file_path like "*/.docker/config.json" ||
   resource.args.file_path like "*.git-credentials" ||
   resource.args.file_path like "*.npmrc" ||
+  resource.args.file_path like "*.pypirc" ||
   resource.args.file_path like "*.netrc"
 };
 
 // Shell commands are text, so this is a tripwire against the common forms,
-// not a sandbox: `git push --force`, deleting a home or root directory,
+// not a sandbox: `git push --force`, `rm -rf` on an absolute or home path,
 // printing a secrets file, piping a download into a shell.
 @id("no-dangerous-shell")
 forbid (principal, action == Action::"Bash", resource)
 when {
   resource.args.command like "*git push*--force*" ||
-  resource.args.command like "*git push*-f *" ||
+  resource.args.command like "*git push* -f" ||
+  resource.args.command like "*git push* -f *" ||
   resource.args.command like "*rm -rf /*" ||
   resource.args.command like "*rm -rf ~*" ||
   resource.args.command like "*cat *.env*" ||

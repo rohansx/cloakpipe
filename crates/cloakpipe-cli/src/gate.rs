@@ -311,7 +311,7 @@ pub(crate) fn gate_from_args(a: &McpProxyArgs) -> Res<Option<cloakpipe_mcp::Tool
         }
     }
     if gate.has_policy() {
-        let path = state_db(a)?;
+        let path = state_db(a.state_db.as_ref())?;
         let counters = cloakpipe_mcp::Counters::open(&path)
             .map_err(|e| usage(format_args!("--state-db {}: {e}", path.display())))?;
         gate = gate.with_policy(counters).map_err(invalid)?;
@@ -400,8 +400,8 @@ fn approvals(a: &McpProxyArgs) -> Res<Option<(PathBuf, Vec<TrustedKey>)>> {
 
 /// Where the policy counters live: `--state-db`, `$CLOAKPIPE_STATE_DB`, or
 /// `$CLOAKPIPE_HOME/state.db` (the directory is created, owner-only).
-fn state_db(a: &McpProxyArgs) -> Res<PathBuf> {
-    if let Some(p) = a.state_db.clone().or_else(|| std::env::var_os("CLOAKPIPE_STATE_DB").filter(|v| !v.is_empty()).map(PathBuf::from)) {
+pub(crate) fn state_db(flag: Option<&PathBuf>) -> Res<PathBuf> {
+    if let Some(p) = flag.cloned().or_else(|| std::env::var_os("CLOAKPIPE_STATE_DB").filter(|v| !v.is_empty()).map(PathBuf::from)) {
         return Ok(p);
     }
     let home = cloakpipe_home().ok_or_else(|| usage("cannot find a home directory for the state database: set --state-db or CLOAKPIPE_HOME"))?;
