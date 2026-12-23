@@ -122,3 +122,50 @@ fn no_sessions_is_a_usage_error() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no session files found"));
 }
+
+/// A config may carry a credential in a URL or on the command line: the
+/// report names the server's host or package, never those.
+#[test]
+fn credentials_in_urls_and_command_lines_are_not_printed() {
+    let home = tempfile::tempdir().unwrap();
+    fake_home(home.path());
+    std::fs::write(
+        home.path().join(".claude.json"),
+        json!({ "mcpServers": {
+            "a": { "url": "https://user:s3cret-a@mcp.example/sse" },
+            "b": { "url": "https://mcp.example?token=s3cret-b" },
+            "c": { "url": "s3cret-c" },
+            "i": { "url": "https://user:s3cret-i/x@mcp.example/" },
+            "d": { "command": "npx", "args": ["--api-key", "s3cret-d", "pkg"] },
+            "e": { "command": "uvx", "args": ["--from", "git+https://s3cret-e@git.example/x", "tool"] },
+            "f": { "command": "npx pkg --token s3cret-f" },
+            "g": { "url": "https://mcp.example/", "headers": { "Authorization": "Bearer ${TOKEN}" } },
+            "h": { "command": "npx", "args": ["-y", "@scope/pkg@1.2.3", "--token", "s3cret-h"] } } })
+        .to_string(),
+    )
+    .unwrap();
+    for args in [&["audit"][..], &["audit", "--json"]] {
+        let text = ok(&bin(home.path()).args(args).output().unwrap());
+        assert!(!text.contains("s3cret"), "{text}");
+        assert!(text.contains("http mcp.example") && text.contains("stdio npx @scope/pkg@1.2.3"), "{text}");
+        assert!(!text.contains("Authorization"), "a reference to the environment is not inline: {text}");
+    }
+}
+
+#[test]
+fn distinct_private_keys_have_distinct_fingerprints() {
+    let home = tempfile::tempdir().unwrap();
+    fake_home(home.path());
+    let key = |c: &str| tool_result(&format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", c.repeat(64)));
+    std::fs::write(home.path().join(".claude/projects/-repo/s2.jsonl"), [key("A"), key("B"), key("A")].join("\n")).unwrap();
+    let v: Value = serde_json::from_str(&ok(&bin(home.path()).args(["audit", "--json"]).output().unwrap())).unwrap();
+    let n = v["credentials"].as_array().unwrap().iter().filter(|c| c["kind"] == "private key").count();
+    assert_eq!(n, 2, "{v}");
+}
+
+#[test]
+fn a_huge_since_means_everything() {
+    let home = tempfile::tempdir().unwrap();
+    fake_home(home.path());
+    ok(&bin(home.path()).args(["audit", "--since", "18446744073709551615"]).output().unwrap());
+}

@@ -26,7 +26,7 @@ static SECRETS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
         ("stripe key", rx(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}")),
         ("google api key", rx(r"\bAIza[0-9A-Za-z_-]{35}\b")),
         ("e2b key", rx(r"\be2b_[0-9a-f]{40}\b")),
-        ("private key", rx(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----")),
+        ("private key", rx(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----(?:[^-]*-----END (?:[A-Z]+ )*PRIVATE KEY-----)?")),
     ]
 });
 
@@ -173,6 +173,21 @@ fn looks_secret(name: &str) -> bool {
     })
 }
 
+/// The host (and port) of a URL, without any `user:password@`, path or query.
+/// `None` for anything else, which could be part of a malformed password.
+fn host(url: &str) -> Option<&str> {
+    let authority = url.split_once("://")?.1.split(['/', '?', '#', '\\']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let (name, port) = host.rsplit_once(':').unwrap_or((host, ""));
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) && port.chars().all(|c| c.is_ascii_digit());
+    plain.then_some(host)
+}
+
+/// `pkg`, `@scope/pkg@1.2`: no option, URL or `user@host` form.
+fn is_package(s: &str) -> bool {
+    !s.starts_with('-') && !s.contains(':') && s.chars().all(|c| c.is_ascii_alphanumeric() || "@/._-".contains(c))
+}
+
 fn json_file(p: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
 }
@@ -180,14 +195,17 @@ fn json_file(p: &Path) -> Option<Value> {
 fn servers_in(map: Option<&Value>, source: &str, out: &mut Vec<Server>) {
     for (name, cfg) in map.and_then(Value::as_object).into_iter().flatten() {
         let transport = match (cfg.get("url").and_then(Value::as_str), cfg.get("command").and_then(Value::as_str)) {
-            (Some(url), _) => format!("http {}", url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url)),
+            (Some(url), _) => format!("http {}", host(url).unwrap_or("(unrecognised url)")),
             (None, Some(cmd)) => {
-                let prog = Path::new(cmd).file_name().map_or(cmd.to_string(), |n| n.to_string_lossy().into_owned());
+                // A whole command line in `command`: its first word only.
+                let prog = cmd.split_whitespace().next().unwrap_or_default().rsplit(['/', '\\']).next().unwrap_or_default();
+                // The package is the first argument, after `-y` alone: behind
+                // any other option it could be that option's value, a secret.
                 let pkg = cfg.get("args").and_then(Value::as_array).and_then(|a| {
-                    a.iter().filter_map(Value::as_str).find(|x| !x.starts_with('-'))
+                    a.iter().filter_map(Value::as_str).find(|x| !matches!(*x, "-y" | "--yes")).filter(|x| is_package(x))
                 });
                 match pkg {
-                    Some(p) if matches!(prog.as_str(), "npx" | "uvx" | "bunx" | "pnpx" | "docker") => format!("stdio {prog} {p}"),
+                    Some(p) if matches!(prog, "npx" | "uvx" | "bunx" | "pnpx" | "docker") => format!("stdio {prog} {p}"),
                     _ => format!("stdio {prog}"),
                 }
             }
@@ -197,7 +215,7 @@ fn servers_in(map: Option<&Value>, source: &str, out: &mut Vec<Server>) {
         for table in ["env", "headers", "http_headers"] {
             for (k, v) in cfg.get(table).and_then(Value::as_object).into_iter().flatten() {
                 let looks_secret = looks_secret(k);
-                let inline = v.as_str().is_some_and(|s| !s.is_empty() && !s.starts_with('$') && !s.starts_with("${"));
+                let inline = v.as_str().is_some_and(|s| !s.is_empty() && !s.starts_with('$') && !s.contains("${"));
                 if looks_secret && inline {
                     inline_secrets.push(k.clone());
                 }

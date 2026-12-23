@@ -43,8 +43,9 @@ pub struct AuditArgs {
     /// Rows per table
     #[arg(long, default_value_t = 10)]
     pub top: usize,
-    /// Also write every MCP call in capture format, one directory per server,
-    /// for `cloakpipe infer` (draft) and `infer --diff` (backtest)
+    /// Also write every tool call in capture format, one directory per MCP
+    /// server plus one for each agent's built-in tools, for `cloakpipe infer`
+    /// (draft) and `infer --diff` (backtest)
     #[arg(long, value_name = "DIR")]
     pub captures: Option<PathBuf>,
     /// With --captures: store each string as its shape only (see `mcp-proxy --capture-shapes`)
@@ -62,7 +63,8 @@ fn home() -> PathBuf {
 
 fn run_inner(a: &AuditArgs) -> Res<i32> {
     let home = home();
-    let since = a.since.map(|d| SystemTime::now() - Duration::from_secs(d * 86_400));
+    // Further back than the clock can go means everything.
+    let since = a.since.and_then(|d| SystemTime::now().checked_sub(Duration::from_secs(d.saturating_mul(86_400))));
     let roots = [
         (Agent::ClaudeCode, a.claude_dir.clone().unwrap_or_else(|| home.join(".claude/projects"))),
         (Agent::Codex, a.codex_dir.clone().unwrap_or_else(|| home.join(".codex/sessions"))),
@@ -88,12 +90,12 @@ fn run_inner(a: &AuditArgs) -> Res<i32> {
     }
     if let Some(dir) = &a.captures {
         let (files, calls) = export(&sessions, dir, a.capture_shapes).map_err(|e| usage(format_args!("--captures {}: {e}", dir.display())))?;
-        eprintln!("wrote {calls} MCP call(s) to {files} capture file(s) under {} (owner-only; delete after use)", dir.display());
+        eprintln!("wrote {calls} tool call(s), arguments included, to {files} capture file(s) under {} (owner-only; delete after use)", dir.display());
     }
     Ok(EXIT_OK)
 }
 
-/// Write each session's MCP calls as capture files, `<dir>/<server>/capture-*.jsonl`.
+/// Write each session's calls as capture files, `<dir>/<server>/capture-*.jsonl`.
 /// Returns `(files, calls)`.
 fn export(sessions: &[Session], dir: &Path, shapes: bool) -> std::io::Result<(usize, usize)> {
     let (mut files, mut calls) = (0, 0);
@@ -286,7 +288,7 @@ impl Report {
         if !self.configured.is_empty() {
             line(&mut o, String::new());
             line(&mut o, format!("MCP SERVERS CONFIGURED ({})", self.configured.len()));
-            for s in self.configured.iter().take(top.max(self.configured.len().min(25))) {
+            for s in &self.configured {
                 let warn = if s.inline_secrets.is_empty() { String::new() } else { format!("  ! credential inline: {}", s.inline_secrets.join(", ")) };
                 line(&mut o, format!("  {:<28} {:<44} {}{warn}", s.name, s.transport, s.source));
             }
@@ -328,7 +330,7 @@ impl Report {
 
         line(&mut o, String::new());
         line(&mut o, "NEXT".into());
-        line(&mut o, "  cloakpipe audit --captures ./captures/                 export MCP calls, one directory per server".into());
+        line(&mut o, "  cloakpipe audit --captures ./captures/                 export calls, one directory per server".into());
         line(&mut o, "  cloakpipe infer ./captures/<server>/ --out draft.yaml   draft a contract from that history".into());
         line(&mut o, "  cloakpipe infer ./captures/<server>/ --diff m.yaml      backtest: every past call the contract refuses".into());
         o

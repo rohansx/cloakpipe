@@ -12,7 +12,7 @@ and a backtest.
 cloakpipe audit                                   # the report
 cloakpipe audit --since 30 --json > audit.json    # last 30 days, for a script
 
-cloakpipe audit --captures ./captures/            # also export the MCP calls
+cloakpipe audit --captures ./captures/            # also export the calls
 cloakpipe infer ./captures/github/ --out github.manifest.draft.yaml   # draft
 cloakpipe infer ./captures/github/ --diff github.manifest.yaml        # backtest
 ```
@@ -63,7 +63,8 @@ history is usually about a month.
 **No value is printed.** A credential appears as its kind and a
 fingerprint, the first 12 hex digits of its SHA-256: enough to tell two
 leaks apart and to match a key you hold, not enough to recover it. Arguments
-appear only as counts. `--json` has the same content.
+appear only as counts. A configured server is shown by its host, or its
+program and package, without the rest of its URL or command line. `--json` has the same content.
 
 ## Draft and backtest from history
 
@@ -81,7 +82,8 @@ server knows them. Built-in calls go to `claude-code-builtin/` and
   reason and path. Run it before you switch a contract from shadow to
   enforce.
 
-`--capture-shapes` stores each string as its shape only, as with the
+The files hold raw arguments, so any credential an agent sent is in them
+verbatim. `--capture-shapes` stores each string as its shape only, as with the
 proxy. Delete the directory when you are done.
 
 ## Limits
