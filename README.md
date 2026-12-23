@@ -1,6 +1,6 @@
 <div align="center">
 
-# CloakPipe
+<h1><picture> <source media="(prefers-color-scheme: dark)" srcset="docs/img/logo-dark.svg"> <img src="docs/img/logo-light.svg" alt="CloakPipe" width="260"></picture></h1>
 
 **Decide what your AI agents can do. Prove what they did.**
 
@@ -22,11 +22,12 @@ The open-source control plane for AI agents.
 CloakPipe sits between an agent and its tools and checks every tool call
 against rules you write. **Models propose. Rules decide.**
 
-```text
-agent ──▶ cloakpipe ──▶ MCP servers
-              │
-              └──▶ signed ledger
-```
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/gate-dark.svg">
+  <img src="docs/img/gate-light.svg" alt="An agent's tool calls pass through CloakPipe: one is allowed, one is held for a human, one is refused. Every decision goes to a signed ledger." width="860">
+</picture>
+</p>
 
 - **Stop** calls outside the contract: an undeclared tool, a wrong
   recipient, the 51st email this hour.
@@ -51,6 +52,13 @@ are in [docs/INSTALL.md](docs/INSTALL.md).
 A support agent is tricked into emailing the customer list to an attacker
 and calling a tool it was never given. Run its four tool calls through the
 gate:
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/calls-dark.svg">
+  <img src="docs/img/calls-light.svg" alt="Four tool calls: one allowed, two refused, one held for approval." width="720">
+</picture>
+</p>
 
 ```bash
 git clone --branch v0.16.0 https://github.com/rohansx/cloakpipe && cd cloakpipe
