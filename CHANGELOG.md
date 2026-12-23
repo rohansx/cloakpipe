@@ -27,7 +27,8 @@ puts Claude Code's built-in tools under the same contract, policy and ledger.
   `loop.max_repeats`, `loop.repeat_window` and a tool's `max_calls` in the
   manifest, and `limits.max_steps` on a session. A session that reaches a limit
   is stopped (`budget_exceeded`, `loop_detected`). A manifest without them
-  keeps its digest ([docs/MANIFEST.md](docs/MANIFEST.md#limits)).
+  keeps its digest ([docs/MANIFEST.md](docs/MANIFEST.md#limits)). `cloakpipe
+  hook` refuses a manifest with limits, as it could not count them.
 - Decision ledger: an optional `session` member, and `session.open`,
   `session.update` and `session.close` events. Entries of a gate without
   sessions are unchanged, and existing verifiers accept the new ones.
@@ -76,6 +77,17 @@ puts Claude Code's built-in tools under the same contract, policy and ledger.
 
 ### Changed
 
+- **Breaking:** a retry of a completed side effect is answered with the stored
+  result only within the task that ran it. The same `idempotency_key` in another
+  task is refused as `operation_conflict` instead of receiving that task's
+  result; the side effect still runs once.
+- **Breaking:** a side-effecting call without `arguments` is now the same
+  operation as one with `{}`, so the two no longer run it twice. The operation
+  ids of calls without `arguments` change: one completed before the upgrade is
+  not recognised as done after it. Approval receipts are unaffected.
+- `mcp-proxy` warns when others can read the listen token file.
+- `POST /decide` keeps up to 10,000 calls awaiting an outcome per session
+  (100,000 in all) instead of 10,000 in all.
 - The state database (`--state-db`) is created readable by its owner only.
 - The gate's decision logic is its own crate, `cloakpipe-gate`: `gate`,
   `broker`, `operations` and `events` moved out of `cloakpipe-mcp`, which
@@ -86,6 +98,8 @@ puts Claude Code's built-in tools under the same contract, policy and ledger.
 
 ### Fixed
 
+- An agent that disconnected while its `POST /mcp` was being decided could leave
+  a call recorded as forwarded that was never sent.
 - A side-effecting call that a lost process left in flight is recorded as
   `unknown` under the task that started it, not under the task of the process
   that found it.

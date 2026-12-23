@@ -8,6 +8,15 @@ of the agent that makes it.
 
 ## Start the gate
 
+Make two secrets, each in a file only its owner can read:
+
+```bash
+(umask 077; openssl rand -hex 32 > admin.key; openssl rand -hex 32 > listen.token)
+chmod 600 admin.key listen.token   # if they exist already
+```
+
+The gate warns at start-up when others can read either file.
+
 ```bash
 cloakpipe mcp-proxy --listen 127.0.0.1:8900 --listen-token-file listen.token \
   --admin-listen 127.0.0.1:8901 --admin-key-file admin.key \
@@ -20,7 +29,8 @@ cloakpipe mcp-proxy --listen 127.0.0.1:8900 --listen-token-file listen.token \
 gate then has **no implicit session**: a call without a session token is
 refused as `session_invalid`, and `--task-context` is a start-up error, since
 an agent could otherwise drop its token to escape its limits. `--capture`,
-which records one task, is refused too.
+which records one task, is refused too, and so is `--transform pii`: all tasks
+would share one vault, and one could read back another's values.
 
 Give the admin key to the system that assigns tasks, never to an agent. It
 must differ from the listen token. Without `--listen-token-file` the session
@@ -28,11 +38,17 @@ token alone identifies an agent.
 
 ## Open a session
 
+Every user of the machine can read a command line, so keep the key and the
+task context off it. curl reads both from files or stdin (`@`):
+
 ```bash
+(umask 077; printf 'Authorization: Bearer %s\n' "$(< admin.key)" > admin.header)
+
 curl -s http://127.0.0.1:8901/admin/v1/sessions \
-  -H "Authorization: Bearer $(cat admin.key)" -H 'Content-Type: application/json' \
-  -d '{"task": {"taskId": "t-981", "ticket": {"customer_email": "dana@customer.example"}},
-       "principal": "agent:support-bot", "ttl": "30m", "limits": {"max_steps": 40}}'
+  -H @admin.header -H 'Content-Type: application/json' -d @- <<'JSON'
+{"task": {"taskId": "t-981", "ticket": {"customer_email": "dana@customer.example"}},
+ "principal": "agent:support-bot", "ttl": "30m", "limits": {"max_steps": 40}}
+JSON
 ```
 
 ```json
@@ -46,7 +62,7 @@ The answer (abridged here) is the only place the token appears. The gate keeps i
 | `task` | Required. The task context, with a non-empty string `taskId`. |
 | `ttl` | How long the session lasts: `30m`, `2h`, at most `30d`. Default `1h`. |
 | `limits.max_steps` | The most calls it may make. It can lower the manifest's `loop.max_steps`, not raise it. |
-| `parent` | A live session. The child ends with it at the latest, and each of its calls also counts against the parent's budget. |
+| `parent` | A live session of the same release. The child ends with it at the latest, and each of its calls also counts against the parent's budget. |
 | `principal` | A label for the ledger. Nothing authenticates it yet. |
 | `release` | The release name whose gates take the session. Default: this gate's. |
 
@@ -68,10 +84,20 @@ a close applies to the next call. A call already forwarded is not recalled.
 
 **MCP over HTTP.** Send the token as `CloakPipe-Session` on `initialize`:
 
-```bash
-claude mcp add --transport http support-tools http://127.0.0.1:8900/mcp \
-  --header "Authorization: Bearer $(cat listen.token)" --header "CloakPipe-Session: $TOKEN"
+```json
+{"mcpServers": {"support-tools": {
+  "type": "http",
+  "url": "http://127.0.0.1:8900/mcp",
+  "headers": {
+    "Authorization": "Bearer ${CLOAKPIPE_LISTEN_TOKEN}",
+    "CloakPipe-Session": "${CLOAKPIPE_SESSION_TOKEN}"
+  }
+}}}
 ```
+
+This is a `.mcp.json` for Claude Code, which fills in the variables from its
+environment. Do not pass the tokens with `claude mcp add --header`: that puts
+them on a command line and stores them in Claude Code's configuration.
 
 The `Mcp-Session-Id` the gate returns is bound to that session for good; the
 header is not read on later requests. Without a live session's token,
@@ -84,12 +110,13 @@ header is not read on later requests. Without a live session's token,
 
 ```bash
 CLOAKPIPE_SESSION="$TOKEN" cloakpipe mcp-proxy \
-  --manifest examples/support-agent/cloakpipe.manifest.yaml --operations-db ops.db \
+  --manifest examples/support-agent/cloakpipe.manifest.yaml --operations-db ops-stdio.db \
   --upstream "python3 examples/support-agent/mock_upstream.py"
 ```
 
 It must use the same state database (`--state-db`) as the gate with the admin
-listener. It does not start if the token is empty, is unknown, has expired or
+listener, and an operations database (`--operations-db`) of its own: a running
+gate locks its. It does not start if the token is empty, is unknown, has expired or
 is for another release. The variable is not passed on to the tool server.
 
 ## Limits
@@ -112,6 +139,8 @@ refused with the same reason, `budget_exceeded` or `loop_detected`, until
 another session is opened. This includes `max_calls`: one call too many to one
 tool stops them all. When a parent's budget runs out, its children stop too.
 
+- Only `tools/call` counts. Listing tools, reading resources and other
+  messages are free, also for a stopped session.
 - Only forwarded calls count. A refused call, a retry while an approval is
   pending, and a side effect answered from the operations store do not.
 - A call that needs approval when no budget is left is `budget_exceeded`, so
@@ -122,6 +151,8 @@ tool stops them all. When a parent's budget runs out, its children stop too.
   counting a call and sending it, that call stays counted.
 - If the state database cannot be read or written, calls are refused as
   `fail_closed`.
+- `cloakpipe hook` refuses a manifest with limits: it runs once per call and has
+  no session to count for.
 - In shadow mode a limit reached is recorded and the call forwarded. The
   session is not stopped.
 - An implicit session is counted in memory. Restarting its gate starts anew.
@@ -152,7 +183,9 @@ session have no `session` member.
 
 The task contexts themselves are in the state database, readable by its owner
 only, until the session is closed. An expired session's are removed when the
-next session is opened.
+next session is opened. Removed or replaced contexts are overwritten in the
+database and its write-ahead log; backups and file system snapshots are yours
+to handle.
 
 ## What this does not protect against
 
@@ -160,7 +193,9 @@ next session is opened.
   Neither listener speaks TLS. Keep them on loopback or behind a proxy that does.
 - A process of the same user can read a stdio gate's environment, the admin
   key file and the state database. Run agents as another user.
-- Two sessions with the same `taskId` share approvals and side effects, and an
-  `idempotency_key` without a `{task.…}` placeholder names the same operation
-  in every task.
+- Two sessions with the same `taskId` share approvals and side effects.
+- An `idempotency_key` without a `{task.…}` placeholder names the same operation
+  in every task. It still runs only once: a second task that asks for it is
+  refused as `operation_conflict` and never sees the first one's result, but it
+  learns that the operation exists.
 - There are no budgets in tokens or money yet.

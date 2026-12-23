@@ -129,7 +129,8 @@ A tool that is not declared is refused as `undeclared_tool`.
 
 All optional. A session is the task the gate was started with, or one opened
 through the admin API ([SESSIONS.md](SESSIONS.md#limits)). Only forwarded calls
-count, and a session that reaches a limit is stopped.
+count, and a session that reaches a limit is stopped. `cloakpipe hook`, which
+has no session, refuses a manifest with limits.
 
 | Key | Meaning | Refused as |
 |---|---|---|
@@ -205,7 +206,9 @@ operations database's own random key, over the release name, the tool and
 the rendered key. The model never supplies it, and the same rendered key
 under the same release is the same operation even after a redeploy. Two
 calls that render the same key but carry different arguments are refused as
-`operation_conflict`.
+`operation_conflict`, and so is a call of another task's that renders a key
+already done: it does not get that task's result. Put `{task.taskId}` in the key
+if each task should have its own.
 
 Without a template, the operation id is derived from the task id and the
 call's fingerprint, so the same call in the same task is the same operation.

@@ -128,8 +128,8 @@ POST /outcome
 - A side-effecting call without an outcome stays in flight, and the same
   call is refused as `reconcile_before_retry`. There is no timeout. The
   operation becomes `unknown` on an `error` outcome, when the gate stops or
-  next starts, or when more than 10,000 calls await an outcome (the oldest
-  is given up). An operator then settles it with
+  next starts, or when more than 10,000 calls of its session (100,000 in
+  all) await an outcome: the oldest is given up. An operator then settles it with
   `cloakpipe operations reconcile`.
 - Bodies over 2 MB are refused with `413`; shorten a longer result before
   reporting it, or the operation stays in flight.

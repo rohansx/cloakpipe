@@ -137,6 +137,12 @@ the environment of a stdio gate (`CLOAKPIPE_SESSION`), the admin key file and
 the state database, which holds open sessions' task contexts in the clear. A
 session's `principal` is a label that nothing authenticates.
 
+**DNS rebinding of a listener without a token.** The listeners accept a
+browser `Origin` that is a loopback one or equals the request's `Host`. A page
+whose own domain is rebound to the gate's address sends both headers with that
+domain, so this check does not stop it. The listen token does, as the page
+cannot know it: set one even on loopback. The admin API always needs its key.
+
 **A compromised gate host.** Root on the gate's machine can stop the gate,
 edit its manifest, read its keys and sign new entries. Anchoring limits the
 damage to history after the last anchored epoch; entries in that
