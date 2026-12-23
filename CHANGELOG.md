@@ -9,12 +9,6 @@ may contain breaking changes; these are marked **Breaking**.
 
 ## [Unreleased]
 
-## [0.16.0] - 2026-12-23
-
-Most of what a coding agent does never passes through an MCP server.
-`cloakpipe audit` shows what your agents already did, and `cloakpipe hook`
-puts Claude Code's built-in tools under the same contract, policy and ledger.
-
 ### Added
 
 - Sessions: one gate can serve several tasks. `mcp-proxy --admin-listen ADDR
@@ -32,6 +26,38 @@ puts Claude Code's built-in tools under the same contract, policy and ledger.
 - Decision ledger: an optional `session` member, and `session.open`,
   `session.update` and `session.close` events. Entries of a gate without
   sessions are unchanged, and existing verifiers accept the new ones.
+
+### Changed
+
+- **Breaking:** a retry of a completed side effect is answered with the stored
+  result only within the task that ran it. The same `idempotency_key` in another
+  task is refused as `operation_conflict` instead of receiving that task's
+  result; the side effect still runs once.
+- **Breaking:** a side-effecting call without `arguments` is now the same
+  operation as one with `{}`, so the two no longer run it twice. The operation
+  ids of calls without `arguments` change: one completed before the upgrade is
+  not recognised as done after it. Approval receipts are unaffected.
+- `mcp-proxy` warns when others can read the listen token file.
+- `POST /decide` keeps up to 10,000 calls awaiting an outcome per session
+  (100,000 in all) instead of 10,000 in all.
+- The state database (`--state-db`) is created readable by its owner only.
+
+### Fixed
+
+- An agent that disconnected while its `POST /mcp` was being decided could leave
+  a call recorded as forwarded that was never sent.
+- A side-effecting call that a lost process left in flight is recorded as
+  `unknown` under the task that started it, not under the task of the process
+  that found it.
+
+## [0.16.0] - 2026-12-23
+
+Most of what a coding agent does never passes through an MCP server.
+`cloakpipe audit` shows what your agents already did, and `cloakpipe hook`
+puts Claude Code's built-in tools under the same contract, policy and ledger.
+
+### Added
+
 - `mcp-proxy --listen ADDR --decide`: decisions for an agent framework that
   runs its own tools, with no MCP server behind the gate. `POST /decide`
   answers allow, deny, approve or replay on the same path as a `tools/call`;
@@ -77,18 +103,6 @@ puts Claude Code's built-in tools under the same contract, policy and ledger.
 
 ### Changed
 
-- **Breaking:** a retry of a completed side effect is answered with the stored
-  result only within the task that ran it. The same `idempotency_key` in another
-  task is refused as `operation_conflict` instead of receiving that task's
-  result; the side effect still runs once.
-- **Breaking:** a side-effecting call without `arguments` is now the same
-  operation as one with `{}`, so the two no longer run it twice. The operation
-  ids of calls without `arguments` change: one completed before the upgrade is
-  not recognised as done after it. Approval receipts are unaffected.
-- `mcp-proxy` warns when others can read the listen token file.
-- `POST /decide` keeps up to 10,000 calls awaiting an outcome per session
-  (100,000 in all) instead of 10,000 in all.
-- The state database (`--state-db`) is created readable by its owner only.
 - The gate's decision logic is its own crate, `cloakpipe-gate`: `gate`,
   `broker`, `operations` and `events` moved out of `cloakpipe-mcp`, which
   re-exports them at their old paths. Decisions, the ledger and the CLI are
@@ -98,11 +112,6 @@ puts Claude Code's built-in tools under the same contract, policy and ledger.
 
 ### Fixed
 
-- An agent that disconnected while its `POST /mcp` was being decided could leave
-  a call recorded as forwarded that was never sent.
-- A side-effecting call that a lost process left in flight is recorded as
-  `unknown` under the task that started it, not under the task of the process
-  that found it.
 - `examples/support-agent/prove/claude-code.agent.yaml`: the prompt was read
   as another `--allowedTools` value, so every Claude Code run failed. It now
   follows `--`. The example also turns off Claude Code's built-in tools
