@@ -483,20 +483,24 @@ impl StdioLink {
 
 // ── upstream side: the agent framework's own tools (`--decide`) ─────────
 
-/// The most calls that wait for their outcome at once.
+/// The most calls of one session that wait for their outcome at once.
 const MAX_AWAITING: usize = 10_000;
+/// And of all sessions: sessions come and go, and what they leave must not
+/// grow without bound.
+const MAX_AWAITING_ALL: usize = 10 * MAX_AWAITING;
 
 /// The upstream behind `POST /decide`: there is no MCP server. A
 /// `tools/call` the gate forwards is held until `POST /outcome` reports
 /// what the framework's tool returned, which becomes the upstream's reply
 /// (so the ledger records the outcome, and a side-effecting call left
-/// without one is `unknown` at shutdown). At [`MAX_AWAITING`] calls the
-/// oldest is given up as never answered, so a framework that reports no
-/// outcomes cannot grow this without bound.
+/// without one is `unknown` at shutdown). At [`MAX_AWAITING`] calls of a
+/// session its oldest is given up as never answered, so a framework that
+/// reports no outcomes cannot grow this without bound, nor push out another
+/// session's calls.
 pub(crate) struct DeferredLink {
-    /// The ids of the calls awaiting their outcome, oldest first.
-    // ponytail: linear search, at most MAX_AWAITING ids; an ordered map if the cap grows.
-    pending: Mutex<VecDeque<u64>>,
+    /// The calls awaiting their outcome, oldest first: id and session.
+    // ponytail: linear search, at most MAX_AWAITING_ALL calls; a queue per session if that shows.
+    pending: Mutex<VecDeque<(u64, Option<Arc<str>>)>>,
     deliver: Deliver,
 }
 
@@ -505,24 +509,30 @@ impl DeferredLink {
         Self { pending: Mutex::new(VecDeque::new()), deliver }
     }
 
-    /// Hold a forwarded call (`/decide` sends nothing but `tools/call`s).
+    /// Hold a forwarded call of no explicit session.
     fn send(&self, message: String) {
-        let Some(n) = serde_json::from_str::<Value>(&message).ok().and_then(|m| m.get("id").and_then(Value::as_u64)) else {
+        self.hold(None, &message);
+    }
+
+    /// Hold a forwarded call of `session`'s (`/decide` sends nothing but
+    /// `tools/call`s).
+    fn hold(&self, session: Option<&str>, message: &str) {
+        let Some(n) = serde_json::from_str::<Value>(message).ok().and_then(|m| m.get("id").and_then(Value::as_u64)) else {
             return;
         };
-        let oldest = {
+        let given_up = {
             let Ok(mut p) = self.pending.lock() else { return };
-            p.push_back(n);
-            if p.len() > MAX_AWAITING { p.front().copied() } else { None }
+            p.push_back((n, session.map(Arc::from)));
+            over_cap(&p, session, MAX_AWAITING, MAX_AWAITING_ALL)
         };
-        if let Some(oldest) = oldest {
-            self.settle(oldest, Err("no outcome was reported and too many calls await one".into()));
+        if let Some(n) = given_up {
+            self.settle(n, Err("no outcome was reported and too many calls await one".into()));
         }
     }
 
     /// Whether call `n` was forwarded and awaits its outcome.
     fn holds(&self, n: u64) -> bool {
-        self.pending.lock().map(|p| p.contains(&n)).unwrap_or(false)
+        self.pending.lock().map(|p| p.iter().any(|(x, _)| *x == n)).unwrap_or(false)
     }
 
     /// The outcome of call `n`: `Ok(result)` is the tool's MCP result
@@ -530,7 +540,7 @@ impl DeferredLink {
     /// (a timeout, a crash): the call fails closed, `unknown` if it has
     /// side effects. `false` when `n` is not awaiting an outcome.
     fn settle(&self, n: u64, outcome: Result<Value, String>) -> bool {
-        let held = self.pending.lock().ok().and_then(|mut p| p.iter().position(|&x| x == n).and_then(|i| p.remove(i)));
+        let held = self.pending.lock().ok().and_then(|mut p| p.iter().position(|(x, _)| *x == n).and_then(|i| p.remove(i)));
         if held.is_none() {
             return false;
         }
@@ -542,6 +552,23 @@ impl DeferredLink {
         (self.deliver)(incoming);
         true
     }
+}
+
+/// The call to give up once `session` holds more than `each`, or all do more
+/// than `all`: the session's oldest, or that of the session holding most.
+fn over_cap(pending: &VecDeque<(u64, Option<Arc<str>>)>, session: Option<&str>, each: usize, all: usize) -> Option<u64> {
+    let oldest = |of: Option<&str>| pending.iter().find(|(_, s)| s.as_deref() == of).map(|(n, _)| *n);
+    if pending.iter().filter(|(_, s)| s.as_deref() == session).count() > each {
+        return oldest(session);
+    }
+    if pending.len() <= all {
+        return None;
+    }
+    let mut held: HashMap<Option<&str>, usize> = HashMap::new();
+    for (_, s) in pending {
+        *held.entry(s.as_deref()).or_default() += 1;
+    }
+    held.into_iter().max_by_key(|(_, n)| *n).and_then(|(s, _)| oldest(s))
 }
 
 enum Link {
@@ -1032,6 +1059,28 @@ async fn delete_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response
     }
 }
 
+/// Decide a message of `session`'s and `send` what is forwarded, in one step
+/// that a caller hanging up cannot split: a call recorded as forwarded is
+/// sent. The answer is a direct one (a refusal, a replayed result), if any.
+async fn decide(
+    hub: Arc<Hub>,
+    session: Option<String>,
+    line: String,
+    send: impl Fn(&Hub, String, String) + Send + 'static,
+) -> Result<Option<String>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let mut direct = None;
+        for action in hub.dispatch.interceptor.on_agent_line_in(session.as_deref(), &line) {
+            match action {
+                Action::ToAgent(reply) => direct = direct.or(Some(reply)),
+                Action::ToUpstream { server, message } => send(&hub, server, message),
+            }
+        }
+        direct
+    })
+    .await
+}
+
 async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(resp) = hub.admit(&headers) {
         return *resp;
@@ -1085,21 +1134,9 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
     };
     let decided = {
         let (hub, bound) = (hub.clone(), bound.clone());
-        tokio::task::spawn_blocking(move || hub.dispatch.interceptor.on_agent_line_in(bound.as_deref(), &line)).await
+        decide(hub, bound, line, |hub, server, message| hub.dispatch.send(&server, message)).await
     };
-    let actions = match decided {
-        Ok(actions) => actions,
-        Err(_) => return rpc_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error"),
-    };
-    // A direct answer (a refusal, a replayed result) is this POST's reply.
-    let mut direct = None;
-    for action in actions {
-        match action {
-            Action::ToAgent(reply) if direct.is_none() => direct = Some(reply),
-            Action::ToAgent(_) => tracing::debug!("a second direct answer; dropped"),
-            Action::ToUpstream { server, message } => hub.dispatch.send(&server, message),
-        }
-    }
+    let Ok(direct) = decided else { return rpc_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error") };
     let reply = match (direct, waiting) {
         (Some(reply), None) => reply,
         (Some(reply), Some((n, original, _))) => {
@@ -1195,18 +1232,10 @@ async fn post_decide(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Byte
     let line = call.to_string();
     // Without a live session the call is refused by the gate, on the record.
     let session = presented_session(&hub, &headers).await.unwrap_or_else(|_| Some(String::new()));
-    // Decided and held in one step, which a caller that hangs up cannot split.
-    let decided = tokio::task::spawn_blocking(move || {
-        let mut direct = None;
-        for action in hub.dispatch.interceptor.on_agent_line_in(session.as_deref(), &line) {
-            match action {
-                Action::ToAgent(reply) => direct = direct.or(Some(reply)),
-                Action::ToUpstream { server, message } => hub.dispatch.send(&server, message),
-            }
-        }
-        direct
-    })
-    .await;
+    let decided = {
+        let (deferred, holder) = (deferred.clone(), session.clone());
+        decide(hub, session, line, move |_, _, message| deferred.hold(holder.as_deref(), &message)).await
+    };
     let Ok(direct) = decided else {
         return plain_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1353,6 +1382,22 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&failed[0]).unwrap()["id"], 0);
         assert!(!link.holds(1) && link.holds(2) && link.holds(max + 1));
         assert!(!link.settle(0, Ok(Value::Null)), "a late outcome settles nothing");
+    }
+
+    #[test]
+    fn a_session_pushes_out_its_own_calls_only() {
+        let link = DeferredLink::new(Arc::new(|_| {}));
+        let call = |n: u64| serde_json::json!({ "id": n, "method": "tools/call" }).to_string();
+        link.hold(Some("ses_a"), &call(0));
+        for n in 1..=MAX_AWAITING as u64 + 1 {
+            link.hold(Some("ses_b"), &call(n));
+        }
+        assert!(link.holds(0), "the other session's");
+        assert!(!link.holds(1) && link.holds(2));
+        // The bound on all of them falls on the session that holds most.
+        let pending: VecDeque<_> = [(1, "a"), (2, "b"), (3, "b"), (4, "c")].map(|(n, s)| (n, Some(Arc::from(s)))).into();
+        assert_eq!(over_cap(&pending, Some("c"), 2, 4), None);
+        assert_eq!(over_cap(&pending, Some("c"), 2, 3), Some(2));
     }
 
     #[test]

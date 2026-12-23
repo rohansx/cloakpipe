@@ -11,7 +11,7 @@
 //!
 //! It is a listener of its own, so no path of the agents' listener reaches
 //! it, and every request needs the admin key, which is not the listen token
-//! ([`AdminListener::bind`] refuses one key for both). It has its own
+//! (the CLI refuses to start with one key for both). It has its own
 //! connections to the state database and the ledger: it never waits for a
 //! decision. A session is opened or changed only if the ledger records it.
 //! The token is in the answer to the opening and nowhere else, and task
