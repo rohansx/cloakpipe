@@ -2,8 +2,8 @@
 //! order contract -> Cedar -> approval, `policy_denied` with the determining
 //! policies, `@approval`, fail-closed errors and persistent counters.
 
-use cloakpipe_mcp::operations::OperationStore;
-use cloakpipe_mcp::{ApprovalRequest, Counters, Denial, GateConfigError, GateMode, ToolGate};
+use cloakpipe_gate::operations::OperationStore;
+use cloakpipe_gate::{ApprovalRequest, Counters, Denial, GateConfigError, GateMode, ToolGate};
 use cloakpipe_receipt::approval::{sign_approval, Approval};
 use cloakpipe_receipt::dsse::TrustedKey;
 use cloakpipe_release::action::fingerprint;

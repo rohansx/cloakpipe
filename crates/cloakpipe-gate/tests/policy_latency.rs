@@ -2,7 +2,7 @@
 //! read from SQLite) is fast enough to sit on every tool call: p99 < 2ms is
 //! the target; CI asserts a generous 5ms so a busy runner does not flake.
 
-use cloakpipe_mcp::{Counters, GateMode, ToolGate};
+use cloakpipe_gate::{Counters, GateMode, ToolGate};
 use cloakpipe_release::v1::Manifest;
 use serde_json::json;
 use std::time::{Duration, Instant};

@@ -92,7 +92,8 @@ A Cargo workspace under `crates/`.
 | Crate | Responsibility |
 |---|---|
 | [`cloakpipe-cli`](../crates/cloakpipe-cli) | The `cloakpipe` binary. |
-| [`cloakpipe-mcp`](../crates/cloakpipe-mcp) | The MCP gate: relay, decision order, approvals, operations store, ledger writes, anchoring thread. |
+| [`cloakpipe-gate`](../crates/cloakpipe-gate) | The gate's decisions, independent of any transport: contract, Cedar and approval checks, approval broker client, operations store, gate events. |
+| [`cloakpipe-mcp`](../crates/cloakpipe-mcp) | The MCP gate: stdio and HTTP transports, the interceptor that runs each decision, ledger writes, tool pinning. |
 | [`cloakpipe-release`](../crates/cloakpipe-release) | Manifests (v1 and legacy), tool contracts, the approval condition language, call fingerprints. |
 | [`cloakpipe-policy`](../crates/cloakpipe-policy) | Cedar evaluation and the persistent call counters. |
 | [`cloakpipe-receipt`](../crates/cloakpipe-receipt) | DSSE envelopes and signed approval receipts. |

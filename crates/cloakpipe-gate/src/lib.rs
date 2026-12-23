@@ -1,0 +1,21 @@
+//! The CloakPipe tool gate's decision logic, independent of how a call
+//! arrives: may this Agent Release call this tool now?
+//!
+//! - [`gate`]: [`ToolGate`], the ordered checks (contract, Cedar policy,
+//!   approval receipt, operation identity) and their [`Denial`]s.
+//! - [`broker`]: files approval requests with an approval broker and fetches
+//!   receipts, off the decision path.
+//! - [`operations`]: the durable state of side-effecting calls.
+//! - [`events`]: what a decision tells the outside world, and its sinks.
+//!
+//! The transports are in `cloakpipe-mcp`, whose interceptor calls the gate,
+//! writes the decision ledger and forwards the call. This crate must not
+//! depend on it (`tools/check_dep_boundary.sh`).
+
+pub mod broker;
+pub mod events;
+pub mod gate;
+pub mod operations;
+
+pub use cloakpipe_policy::Counters;
+pub use gate::{ApprovalRequest, ApprovedCall, Authorization, Denial, GateConfigError, GateMode, OperationKey, ToolGate};

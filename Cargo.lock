@@ -713,6 +713,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloakpipe-gate"
+version = "0.15.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "cloakpipe-cert",
+ "cloakpipe-ledger",
+ "cloakpipe-policy",
+ "cloakpipe-receipt",
+ "cloakpipe-release",
+ "ed25519-dalek",
+ "hex",
+ "hmac",
+ "rand 0.8.6",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cloakpipe-ledger"
 version = "0.15.0"
 dependencies = [
@@ -749,10 +774,9 @@ version = "0.15.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.23.1",
  "chrono",
- "cloakpipe-cert",
  "cloakpipe-core",
+ "cloakpipe-gate",
  "cloakpipe-ledger",
  "cloakpipe-policy",
  "cloakpipe-receipt",

@@ -108,7 +108,7 @@ fn the_gate_crates_are_not_described_as_a_privacy_proxy() {
     let ws = workspace();
     for (dir, m) in members() {
         let n = name(&m);
-        if n == "cloakpipe-cli" || n == "cloakpipe-mcp" {
+        if n == "cloakpipe-cli" || n == "cloakpipe-mcp" || n == "cloakpipe-gate" {
             let desc = field(&m, &ws, "description").and_then(Value::as_str).unwrap().to_lowercase();
             assert!(!desc.contains("privacy proxy"), "{dir}: {desc}");
             assert!(!desc.contains("privacy tools"), "{dir}: {desc}");

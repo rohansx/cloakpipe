@@ -1,6 +1,6 @@
-//! Contract tests for `cloakpipe_mcp::gate` (see the module doc comment).
+//! Contract tests for `cloakpipe_gate::gate` (see the module doc comment).
 
-use cloakpipe_mcp::{Denial, GateMode, ToolGate};
+use cloakpipe_gate::{Denial, GateMode, ToolGate};
 use cloakpipe_receipt::dsse::TrustedKey;
 use cloakpipe_release::AgentRelease;
 use ed25519_dalek::SigningKey;
@@ -187,7 +187,7 @@ mod certification {
 
 mod contracts {
     use super::*;
-    use cloakpipe_mcp::GateConfigError;
+    use cloakpipe_gate::GateConfigError;
     use cloakpipe_release::contract::ToolContract;
     use cloakpipe_release::{parse_path, ArtifactRef, Format};
     use serde_json::Value;
@@ -343,7 +343,7 @@ mod contracts {
         assert!(err.to_string().contains("--operations-db"), "{err}");
 
         let dir = tempfile::tempdir().unwrap();
-        let store = cloakpipe_mcp::operations::OperationStore::open(dir.path().join("ops.db")).unwrap();
+        let store = cloakpipe_gate::operations::OperationStore::open(dir.path().join("ops.db")).unwrap();
         let g = gate_for(&m).with_contracts(vec![c], Some(task())).unwrap().with_operations(store).unwrap();
         assert!(g.has_operations());
         assert!(g.ready().is_ok());
@@ -357,7 +357,7 @@ mod contracts {
         let c = contract(true, false);
         let m = release_binding(&[&c]);
         let dir = tempfile::tempdir().unwrap();
-        let open = || cloakpipe_mcp::operations::OperationStore::open(dir.path().join("ops.db")).unwrap();
+        let open = || cloakpipe_gate::operations::OperationStore::open(dir.path().join("ops.db")).unwrap();
         let key = open().operation_id_key().unwrap();
         let g = gate_for(&m).with_contracts(vec![c.clone()], Some(task())).unwrap().with_operations(open()).unwrap();
         let auth = g.authorize("crm.patch", Some(&args()), NOW).unwrap();
@@ -435,7 +435,7 @@ mod contracts {
 mod approvals {
     use super::*;
     use cloakpipe_receipt::approval::{sign_approval, Approval};
-    use cloakpipe_mcp::ApprovedCall;
+    use cloakpipe_gate::ApprovedCall;
     use cloakpipe_release::action::{fingerprint, ToolCallFingerprint};
     use cloakpipe_release::contract::ToolContract;
     use cloakpipe_release::{parse_path, ArtifactRef, Format, ReleaseHash};
