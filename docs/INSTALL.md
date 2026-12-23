@@ -1,5 +1,28 @@
 # Install, build options and other commands
 
+## One-line install
+
+```sh
+curl -fsSL https://cloakpipe.co/install.sh | sh
+```
+
+It downloads the release binary for your platform, checks its SHA-256 and
+installs `cloakpipe` to `~/.local/bin`, without sudo. To read it first:
+`curl -fsSL https://cloakpipe.co/install.sh -o install.sh; less install.sh; sh install.sh`.
+The script is [`install.sh`](../install.sh) in this repository.
+
+| Variable | Effect |
+|---|---|
+| `CLOAKPIPE_VERSION` | The release to install, `0.16.0` or `v0.16.0`. Default: the latest release |
+| `CLOAKPIPE_INSTALL_DIR` | Where the binary goes. Default: `~/.local/bin` |
+| `CLOAKPIPE_DRY_RUN=1` or `--dry-run` | Print what it would do and stop |
+
+Prebuilt binaries are static Linux builds for x86_64 and arm64. On any
+other platform the script says so and runs `cargo install --locked
+cloakpipe-cli` at the same version, if cargo is installed.
+
+## With cargo
+
 `cargo install --locked cloakpipe-cli@0.16.0` installs `cloakpipe` from
 crates.io, and `cargo install --locked cloakpipe-verify@0.16.0` the
 standalone verifier. From a checkout, use `--path crates/cloakpipe-cli`

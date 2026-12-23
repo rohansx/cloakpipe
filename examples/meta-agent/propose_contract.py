@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A Meta model drafts the agent's contract; CloakPipe's own validator decides.
 
-Model proposes, code disposes, applied to writing the rules themselves:
+Models propose, rules decide, applied to writing the rules themselves:
 
   1. Run the agent in shadow mode on ordinary tickets (every call is
      forwarded, and recorded in calls.jsonl).
