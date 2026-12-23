@@ -40,7 +40,7 @@ it out explicitly in your PR.
 
 ## Project Structure
 
-CloakPipe is a Cargo workspace; see the crate map in the [README](README.md#architecture).
+CloakPipe is a Cargo workspace; see the crate map in the [install notes](docs/INSTALL.md#crate-map).
 Normative specifications live in [`docs/`](docs): `MANIFEST.md`,
 `POLICY.md`, `ACTION_BOUNDARY.md` (contracts, approvals, operations, the
 decision ledger) and `ANCHORING.md`; the certification-era formats are in
