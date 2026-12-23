@@ -91,6 +91,12 @@ forbid (principal, action == Action::"send_email", resource)
 when { resource.args has cc && !(resource.args.cc like "*@ourcompany.com") };
 ```
 
+`like` matches the argument as text, and the tool may read it differently.
+A rule for `*.env` does not match `/repo/.env/.`, which a filesystem server
+opens as `/repo/.env`. Make the manifest admit only one spelling (an
+absolute, canonical path `pattern`, as in the filesystem example) before a
+policy matches on it. Text never shows where a symlink points.
+
 ## Approval
 
 `@approval("<route>")` on a permit makes the calls it permits need a signed
