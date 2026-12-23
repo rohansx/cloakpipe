@@ -89,7 +89,7 @@ pub struct Draft {
 
 const MONEY_TOOL: &[&str] = &["refund", "pay", "charge", "transfer", "invoice", "withdraw", "wire", "credit", "payout"];
 const DATA_OUT_TOOL: &[&str] = &["export", "dump", "download", "share", "forward"];
-const SIDE_EFFECT_TOOL: &[&str] = &[
+pub(crate) const SIDE_EFFECT_TOOL: &[&str] = &[
     "send", "create", "update", "delete", "remove", "issue", "refund", "pay", "charge", "transfer", "post", "write", "cancel", "close",
     "invoice", "export", "set", "add", "book",
 ];
@@ -146,8 +146,13 @@ fn infer_tool(name: &str, calls: &[(usize, Option<&Value>)], sessions: &[Session
     if outliers.len() == n {
         outliers.clear(); // Nothing left to learn from: keep them all, flagged by low confidence.
     }
-    for (i, why) in &outliers {
+    // A long history has hundreds; the first few show the kind, `--diff` lists them all.
+    const SHOWN: usize = 5;
+    for (i, why) in outliers.iter().take(SHOWN) {
         review.push(format!("outlier excluded: {name} call #{} ({why})", i + 1));
+    }
+    if outliers.len() > SHOWN {
+        review.push(format!("outlier excluded: {name}, {} more calls (run `infer --diff` against this draft to list them)", outliers.len() - SHOWN));
     }
     // Pass 2: rules from the calls that remain.
     let kept: Vec<(usize, Option<&Value>)> = calls.iter().enumerate().filter(|(i, _)| !outliers.contains_key(i)).map(|(_, c)| *c).collect();
@@ -282,9 +287,7 @@ fn infer_string(ctx: &Ctx, values: &[(usize, &Value)], spec: &mut Spec, review: 
         }
         return format!("{note}; {confidence} confidence");
     }
-    if shaped {
-        review.push(format!("shape-only: {}.{} was captured as shapes: no enum, domain or host can be drafted", ctx.tool, ctx.path));
-    }
+    // Shape-only captures are said once in the draft's header, not per argument.
     let raw: Vec<&str> = values.iter().filter_map(|(_, v)| v.as_str()).collect();
     let distinct: BTreeSet<&str> = raw.iter().copied().collect();
     let classes: BTreeSet<String> = values.iter().map(|(_, v)| class_of(v)).collect();
@@ -302,6 +305,14 @@ fn infer_string(ctx: &Ctx, values: &[(usize, &Value)], spec: &mut Spec, review: 
         }
     }
     spec.max_len = Some(if low { longest as u64 } else { nice_ceil(longest as f64 * 1.15, 1) as u64 }.max(1));
+    // Tools that pass a token to a command line (git refs, branch names,
+    // package names) are where option injection lands: `--output=/x`. If
+    // no observed token started with `-`, the draft does not allow one.
+    let one_word = |s: &&str| !s.is_empty() && !s.starts_with('-') && !s.contains(char::is_whitespace);
+    if !low && !shaped && raw.len() == n && raw.iter().all(one_word) {
+        spec.pattern = Some(r"[^-][\s\S]*".into());
+        return format!("longest seen {longest}, none starting with '-'; e.g. {example}");
+    }
     format!("longest seen {longest}; e.g. {example}")
 }
 
@@ -631,6 +642,17 @@ mod tests {
         let t = &infer(&[session(json!({}), calls)], &Options::default()).tools[0];
         assert_eq!(t.args["amount"].spec.max, Some(Number::from(150)));
         assert_eq!(t.approval.as_deref(), Some("amount > 120"));
+    }
+
+    #[test]
+    fn tokens_never_seen_with_a_leading_dash_refuse_one() {
+        let revs = ["HEAD", "HEAD~1", "HEAD~2", "main", "v8.1.0", "abc1234", "HEAD~3"];
+        let calls: Vec<(&str, Value)> = revs.iter().map(|r| ("git_show", json!({ "revision": r }))).collect();
+        let draft = infer(&[session(json!({}), calls)], &Options::default());
+        let spec = &draft.tools[0].args["revision"].spec;
+        let re = regex::Regex::new(&format!("^(?:{})$", spec.pattern.as_deref().unwrap())).unwrap();
+        assert!(revs.iter().all(|r| re.is_match(r)), "every observed value passes");
+        assert!(!re.is_match("--output=/tmp/x") && !re.is_match("-p"), "an option does not");
     }
 
     #[test]
