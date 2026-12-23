@@ -9,16 +9,14 @@
 //! and, with the opt-in PII transform, masking PII in calls and rehydrating
 //! results.
 
-pub mod broker;
 pub mod capture;
 mod catalog;
-pub mod events;
-pub mod gate;
 pub mod http;
-pub mod operations;
 pub mod proxy;
 pub mod servers;
 pub mod tools_lock;
+// The decision logic, at the paths it had before it was a crate of its own.
+pub use cloakpipe_gate::{broker, events, gate, operations};
 pub use events::{
     DecisionRecord, EventKind, EventSink, GateEvent, JsonlSink, NoopSink, OtelConfig, OtelSink, WebhookConfig, WebhookFormat, WebhookSink,
     EVENT_SCHEMA,

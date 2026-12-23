@@ -1,7 +1,7 @@
 //! The operations store: the durable state of side-effecting tool calls
 //! (docs/ACTION_BOUNDARY.md, "Operation outcomes").
 
-use cloakpipe_mcp::operations::{Begin, OperationState, OperationStore, ReconcileError};
+use cloakpipe_gate::operations::{Begin, OperationState, OperationStore, ReconcileError};
 use std::path::Path;
 
 const DIGEST: [u8; 32] = [0xab; 32];

@@ -31,6 +31,15 @@ may contain breaking changes; these are marked **Breaking**.
   per trace, and a `cloakpipe.task` attribute gives the task context
   ([docs/INFER.md](docs/INFER.md)).
 
+### Changed
+
+- The gate's decision logic is its own crate, `cloakpipe-gate`: `gate`,
+  `broker`, `operations` and `events` moved out of `cloakpipe-mcp`, which
+  re-exports them at their old paths. Decisions, the ledger and the CLI are
+  unchanged. Log lines from the moved code now have targets starting with
+  `cloakpipe_gate`, so a `RUST_LOG` filter on `cloakpipe_mcp` no longer
+  selects them.
+
 ### Fixed
 
 - `examples/support-agent/prove/claude-code.agent.yaml`: the prompt was read

@@ -52,8 +52,9 @@ jobs:
         run: |
           cargo test -p cloakpipe-verify --features release-pack
           cargo clippy -p cloakpipe-verify --all-targets --features release-pack -- -D warnings
-      # The default gate (cloakpipe-mcp) and the evidence crates must not pull
-      # in the certification pipeline, and the default `cloakpipe` binary
+      # The default gate (cloakpipe-gate, cloakpipe-mcp) and the evidence
+      # crates must not pull in the certification pipeline, cloakpipe-gate
+      # must not depend on a transport, and the default `cloakpipe` binary
       # (cloakpipe-cli, cloakpipe-proxy) must not pull in ort, tokenizers,
       # the RAG crates or cloakpipe-cert.
       - name: Dependency boundary (gate, evidence crates and the lean default binary)

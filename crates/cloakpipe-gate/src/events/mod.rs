@@ -1,7 +1,7 @@
 //! Gate events: what a human (or an alerting pipeline) should hear about.
 //!
 //! The interceptor hands a [`GateEvent`] to every [`EventSink`] in
-//! [`ProxyContext::events`](crate::ProxyContext::events) at each decision
+//! `cloakpipe_mcp::ProxyContext::events` at each decision
 //! point that deserves attention: a refused call, an approval request, a
 //! receipt that does not match, a would-deny in shadow mode, a side effect
 //! replayed or left unknown, an upstream tool whose definition drifted. An

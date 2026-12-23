@@ -1,0 +1,43 @@
+[package]
+name = "cloakpipe-gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["ai-agents", "policy", "gate", "approval", "llm"]
+categories = ["development-tools"]
+description = "The CloakPipe tool gate's decision logic: contracts, Cedar policy, approvals, side-effect operations and gate events, independent of any transport"
+
+[dependencies]
+cloakpipe-ledger = { path = "../cloakpipe-ledger", version = "0.15.0" }
+cloakpipe-release = { path = "../cloakpipe-release", version = "0.15.0" }
+cloakpipe-receipt = { path = "../cloakpipe-receipt", version = "0.15.0" }
+cloakpipe-policy = { path = "../cloakpipe-policy", version = "0.15.0" }
+# Legacy: only the `certification` feature verifies certification statements.
+cloakpipe-cert = { path = "../cloakpipe-cert", version = "0.15.0", optional = true }
+base64 = { version = "0.23", optional = true }
+chrono = { workspace = true }
+# The approval broker client and event delivery (webhooks, OTLP/HTTP), on
+# their own threads (blocking).
+reqwest = { workspace = true, features = ["blocking"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+sha2 = "0.10"
+hmac = "0.12"
+rusqlite = { workspace = true }
+rand = { workspace = true }
+
+[features]
+# Legacy (source only, off by default): the gate also refuses every call
+# unless the release holds a certification that verifies now for the gate's
+# environment (`ToolGate::with_certification`). Removed in a later release.
+certification = ["dep:cloakpipe-cert", "dep:base64"]
+
+[dev-dependencies]
+tempfile = "3"
+ed25519-dalek = "2"
+hex = "0.4"
+uuid = { workspace = true }

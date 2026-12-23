@@ -228,8 +228,8 @@ write included.
 
 ## Library use
 
-The sinks are in `cloakpipe_mcp::events` and are re-exported from the
-crate root: `JsonlSink`, `WebhookSink`, `OtelSink`. You can also implement
+The sinks are in `cloakpipe_gate::events`. `cloakpipe_mcp` re-exports them,
+as `cloakpipe_mcp::events` and from its crate root: `JsonlSink`, `WebhookSink`, `OtelSink`. You can also implement
 the `EventSink` trait yourself. `emit` gets each event, the default no-op
 `decision` gets every tool-call decision, and `flush` is called when the
 proxy stops. All three are called on the decision path, so they must

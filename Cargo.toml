@@ -7,6 +7,7 @@ members = [
     "crates/cloakpipe-proxy",
     "crates/cloakpipe-local",
     "crates/cloakpipe-audit",
+    "crates/cloakpipe-gate",
     "crates/cloakpipe-mcp",
     "crates/cloakpipe-cli",
     "crates/cloakpipe-ledger",

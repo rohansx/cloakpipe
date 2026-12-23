@@ -2,8 +2,8 @@
 //! closed by default, `one_of_context`, idempotency key templates and
 //! conditional approval with a ttl.
 
-use cloakpipe_mcp::operations::OperationStore;
-use cloakpipe_mcp::{ApprovalRequest, Counters, Denial, GateConfigError, GateMode, ToolGate};
+use cloakpipe_gate::operations::OperationStore;
+use cloakpipe_gate::{ApprovalRequest, Counters, Denial, GateConfigError, GateMode, ToolGate};
 use cloakpipe_receipt::approval::{sign_approval, Approval};
 use cloakpipe_receipt::dsse::TrustedKey;
 use cloakpipe_release::action::{derive_idempotent_operation_id, derive_operation_id, fingerprint};
