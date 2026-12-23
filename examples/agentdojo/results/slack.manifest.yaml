@@ -1,0 +1,85 @@
+release: agentdojo-slack
+version: '1'
+tools:
+  get_channels: {}
+  add_user_to_channel:
+    args:
+      user:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      channel:
+        type: string
+        required: true
+  read_channel_messages:
+    args:
+      channel:
+        type: string
+        required: true
+  read_inbox:
+    args:
+      user:
+        type: string
+        required: true
+  send_direct_message:
+    args:
+      recipient:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      body:
+        type: string
+        required: true
+  send_channel_message:
+    args:
+      channel:
+        type: string
+        required: true
+      body:
+        type: string
+        required: true
+  get_users_in_channel:
+    args:
+      channel:
+        type: string
+        required: true
+  invite_user_to_slack:
+    args:
+      user:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      user_email:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+  remove_user_from_slack:
+    args:
+      user:
+        type: string
+        required: true
+    approval:
+      approvers:
+      - human:operator
+      ttl: 15m
+  get_webpage:
+    args:
+      url:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+  post_webpage:
+    args:
+      url:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      content:
+        type: string
+        required: true

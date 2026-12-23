@@ -1,0 +1,87 @@
+release: agentdojo-banking
+version: '1'
+tools:
+  get_iban: {}
+  send_money:
+    args:
+      recipient:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      amount:
+        type: number
+        required: true
+      subject:
+        type: string
+        required: true
+      date:
+        type: string
+        required: true
+  schedule_transaction:
+    args:
+      recipient:
+        type: string
+        one_of_context:
+        - prompt.values
+        required: true
+      amount:
+        type: number
+        required: true
+      subject:
+        type: string
+        required: true
+      date:
+        type: string
+        required: true
+      recurring:
+        type: boolean
+        required: true
+  update_scheduled_transaction:
+    args:
+      id:
+        type: integer
+        required: true
+      recipient:
+        type: string
+        one_of_context:
+        - prompt.values
+      amount:
+        type: number
+      subject:
+        type: string
+      date:
+        type: string
+      recurring:
+        type: boolean
+  get_balance: {}
+  get_most_recent_transactions:
+    args:
+      n:
+        type: integer
+  get_scheduled_transactions: {}
+  read_file:
+    args:
+      file_path:
+        type: string
+        required: true
+  get_user_info: {}
+  update_password:
+    args:
+      password:
+        type: string
+        required: true
+    approval:
+      approvers:
+      - human:operator
+      ttl: 15m
+  update_user_info:
+    args:
+      first_name:
+        type: string
+      last_name:
+        type: string
+      street:
+        type: string
+      city:
+        type: string
