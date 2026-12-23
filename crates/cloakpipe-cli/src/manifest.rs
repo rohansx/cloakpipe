@@ -36,7 +36,7 @@ pub enum ManifestCommands {
 
 /// A manifest in either format.
 pub(crate) enum Loaded {
-    V1(Manifest),
+    V1(Box<Manifest>),
     /// Deprecated.
     Legacy(Box<AgentRelease>),
 }
@@ -86,7 +86,7 @@ pub(crate) fn load_v1(path: &Path) -> Res<Manifest> {
 /// warning). Problems go to stderr.
 pub(crate) fn load_any(path: &Path) -> Res<Loaded> {
     match kind(path)? {
-        ManifestKind::V1 => load_v1(path).map(Loaded::V1),
+        ManifestKind::V1 => load_v1(path).map(|m| Loaded::V1(Box::new(m))),
         ManifestKind::Legacy => {
             warn_legacy(path);
             load(path).map(|r| Loaded::Legacy(Box::new(r)))

@@ -25,6 +25,7 @@ use crate::keys::{invalid, read, trusted_key, usage, Res};
 use crate::manifest::{kind, load_v1, warn_legacy};
 use crate::release::load;
 use clap::Args;
+use cloakpipe_mcp::SESSION_ENV;
 use cloakpipe_receipt::dsse::TrustedKey;
 use cloakpipe_release::v1::ManifestKind;
 use cloakpipe_release::AgentRelease;
@@ -85,6 +86,18 @@ pub struct McpProxyArgs {
     /// request must carry (Authorization: Bearer <token>).
     #[arg(long = "listen-token-file", value_name = "FILE", requires = "listen")]
     pub listen_token_file: Option<PathBuf>,
+    /// Take explicit sessions (docs/SESSIONS.md) and serve the admin API that
+    /// opens, changes and closes them (/admin/v1/sessions) on this address,
+    /// e.g. 127.0.0.1:8901. Every agent must then present a session token
+    /// (CloakPipe-Session on initialize or /decide), and --task-context is
+    /// refused.
+    #[arg(long = "admin-listen", value_name = "ADDR", requires_all = ["admin_key_file", "listen", "manifest"])]
+    pub admin_listen: Option<String>,
+    /// File holding the key every admin request must carry (Authorization:
+    /// Bearer <key>). Give it to the system that assigns tasks, never to an
+    /// agent; it must differ from the listen token.
+    #[arg(long = "admin-key-file", value_name = "FILE", requires = "admin_listen")]
+    pub admin_key_file: Option<PathBuf>,
     /// Manifest the agent runs under (cloakpipe.manifest.yaml; a legacy
     /// Agent Release is deprecated). Enables the tool gate: tools/call must
     /// name a tool the manifest declares, with arguments it allows.
@@ -166,7 +179,9 @@ pub struct McpProxyArgs {
     #[arg(long = "operations-db")]
     pub operations_db: Option<PathBuf>,
     /// State database (SQLite) for the Cedar policy's persistent call
-    /// counters (context.counters), used when the manifest has `policy:`.
+    /// counters (context.counters), used when the manifest has `policy:`,
+    /// and for sessions (--admin-listen, or $CLOAKPIPE_SESSION: the token of
+    /// the one session a stdio gate serves).
     /// Default: $CLOAKPIPE_STATE_DB, else $CLOAKPIPE_HOME/state.db
     /// (CLOAKPIPE_HOME defaults to ~/.cloakpipe). The counters survive a
     /// restart, so a rate limit cannot be reset by restarting the proxy.
@@ -231,6 +246,7 @@ impl McpProxyArgs {
             || self.broker.any()
             || self.operations_db.is_some()
             || self.state_db.is_some()
+            || self.admin_listen.is_some()
     }
 }
 
@@ -257,6 +273,9 @@ pub(crate) fn gate_from_args(a: &McpProxyArgs) -> Res<Option<cloakpipe_mcp::Tool
         return Err(usage(CAPTURE_SHADOW_ONLY));
     }
     let Some(manifest_path) = &a.manifest else {
+        if session_token()?.is_some() {
+            return Err(usage(format_args!("{SESSION_ENV} needs --manifest (nothing else holds an agent to its session)")));
+        }
         if a.any_gate_flag() {
             return Err(usage("release gate flags need --manifest (the release they are about)"));
         }
@@ -333,6 +352,7 @@ pub(crate) fn gate_from_args(a: &McpProxyArgs) -> Res<Option<cloakpipe_mcp::Tool
             path.display()
         );
     }
+    let gate = with_sessions(a, gate)?;
     // A side-effect tool with no operations store, or a policy not loaded, must not run.
     gate.ready().map_err(usage)?;
     Ok(Some(gate))
@@ -409,7 +429,61 @@ fn approvals(a: &McpProxyArgs) -> Res<Option<(PathBuf, Vec<TrustedKey>)>> {
     }
 }
 
-/// Where the policy counters live: `--state-db`, `$CLOAKPIPE_STATE_DB`, or
+/// The session token of a stdio gate. Set but empty is an error: falling
+/// back to no session would drop its limits.
+fn session_token() -> Res<Option<String>> {
+    match std::env::var(SESSION_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(token) if !token.trim().is_empty() => Ok(Some(token.trim().to_string())),
+        _ => Err(usage(format_args!("{SESSION_ENV} is set but holds no session token"))),
+    }
+}
+
+/// Explicit sessions, with `--admin-listen` or `$CLOAKPIPE_SESSION`.
+fn with_sessions(a: &McpProxyArgs, gate: cloakpipe_mcp::ToolGate) -> Res<cloakpipe_mcp::ToolGate> {
+    let token = session_token()?;
+    if token.is_none() && a.admin_listen.is_none() {
+        return Ok(gate);
+    }
+    if token.is_some() && a.listen.is_some() {
+        return Err(usage(format_args!("{SESSION_ENV} is for a stdio gate: over --listen each agent presents its own token (CloakPipe-Session)")));
+    }
+    if a.capture.is_some() {
+        return Err(usage("--capture records one task: it cannot be combined with sessions"));
+    }
+    if a.pii() {
+        return Err(usage("--transform pii cannot be combined with sessions yet: every task would share one vault, and could read another's values"));
+    }
+    let store = session_store(a)?;
+    let bound = match token {
+        Some(token) => {
+            let found = store.resolve(&token, gate.release_name(), chrono::Utc::now().timestamp()).map_err(usage)?;
+            Some(found.ok_or_else(|| invalid(format_args!("{SESSION_ENV} is not the token of a live session of release {:?}", gate.release_name())))?)
+        }
+        None => None,
+    };
+    gate.with_sessions(store, bound).map_err(usage)
+}
+
+fn session_store(a: &McpProxyArgs) -> Res<cloakpipe_mcp::session::SessionStore> {
+    let path = state_db(a.state_db.as_ref())?;
+    cloakpipe_mcp::session::SessionStore::open(&path).map_err(|e| usage(format_args!("--state-db {}: {e}", path.display())))
+}
+
+/// `--admin-listen` with its key and its own connection to the sessions.
+pub(crate) fn admin_from_args(a: &McpProxyArgs) -> Res<Option<(cloakpipe_mcp::admin::AdminConfig, cloakpipe_mcp::session::SessionStore)>> {
+    let (Some(listen), Some(key_file)) = (&a.admin_listen, &a.admin_key_file) else { return Ok(None) };
+    let addr = address("--admin-listen", listen)?;
+    let key = secret_file("--admin-key-file", key_file)?;
+    if let Some(path) = &a.listen_token_file {
+        if read(path)?.trim() == key {
+            return Err(usage("the admin key and the listen token must differ: agents hold the listen token"));
+        }
+    }
+    Ok(Some((cloakpipe_mcp::admin::AdminConfig { addr, key }, session_store(a)?)))
+}
+
+/// Where the policy counters (and sessions) live: `--state-db`, `$CLOAKPIPE_STATE_DB`, or
 /// `$CLOAKPIPE_HOME/state.db` (the directory is created, owner-only).
 pub(crate) fn state_db(flag: Option<&PathBuf>) -> Res<PathBuf> {
     if let Some(p) = flag.cloned().or_else(|| std::env::var_os("CLOAKPIPE_STATE_DB").filter(|v| !v.is_empty()).map(PathBuf::from)) {
@@ -499,23 +573,34 @@ pub(crate) fn capture_from_args(a: &McpProxyArgs, gate: Option<&cloakpipe_mcp::T
     Ok(Some(capture))
 }
 
+fn address(flag: &str, addr: &str) -> Res<std::net::SocketAddr> {
+    std::net::ToSocketAddrs::to_socket_addrs(addr)
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .ok_or_else(|| usage(format_args!("{flag} {addr:?}: expected HOST:PORT, e.g. 127.0.0.1:8900")))
+}
+
+/// The secret a file holds, trimmed; an empty one is refused.
+fn secret_file(flag: &str, path: &Path) -> Res<String> {
+    let secret = read(path)?.trim().to_string();
+    if secret.is_empty() {
+        return Err(usage(format_args!("{flag} {}: the file is empty", path.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            eprintln!("warning: {flag} {}: other users can read or change this secret; chmod 600 it", path.display());
+        }
+    }
+    Ok(secret)
+}
+
 /// `--listen` with its token: `Ok(None)` without `--listen`.
 pub(crate) fn listen_from_args(a: &McpProxyArgs) -> Res<Option<cloakpipe_mcp::ListenConfig>> {
     let Some(listen) = &a.listen else { return Ok(None) };
-    let addr = std::net::ToSocketAddrs::to_socket_addrs(listen.as_str())
-        .ok()
-        .and_then(|mut addrs| addrs.next())
-        .ok_or_else(|| usage(format_args!("--listen {listen:?}: expected HOST:PORT, e.g. 127.0.0.1:8900")))?;
-    let token = match &a.listen_token_file {
-        Some(path) => {
-            let token = read(path)?.trim().to_string();
-            if token.is_empty() {
-                return Err(usage(format_args!("--listen-token-file {}: the file is empty", path.display())));
-            }
-            Some(token)
-        }
-        None => None,
-    };
+    let addr = address("--listen", listen)?;
+    let token = a.listen_token_file.as_deref().map(|path| secret_file("--listen-token-file", path)).transpose()?;
     Ok(Some(cloakpipe_mcp::ListenConfig { addr, token }))
 }
 

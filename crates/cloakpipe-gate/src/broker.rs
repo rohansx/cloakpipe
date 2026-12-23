@@ -28,7 +28,10 @@
 //!   - `expired`: nobody decided in time. The call stays `approval_required`
 //!     and the next retry files a new request.
 //!
-//!   A record whose `task_id` names another task is skipped: gate processes
+//!   Requests, denials and files are kept per task and fingerprint: the
+//!   implicit session's files are in the approvals directory itself, any
+//!   other task's in `<approvals dir>/<sha256 of the task id>/`. A record
+//!   whose `task_id` names a task that is not this gate's is skipped: gate processes
 //!   with other task contexts may share the gate at the broker, and their
 //!   receipts and denials are not about this process's calls.
 //!
@@ -51,6 +54,7 @@ use cloakpipe_receipt::approval::{verify_approval, ApprovalCheck, ApprovalError}
 use cloakpipe_receipt::dsse::{parse_rfc3339, Envelope, TrustedKey};
 use cloakpipe_release::action::ToolCallFingerprint;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -141,6 +145,8 @@ impl RequestStatus {
 pub struct BrokerRequest {
     pub fingerprint: ToolCallFingerprint,
     pub tool: String,
+    /// The task the call is for: a receipt must be signed for it.
+    pub task_id: String,
     pub approvers: Vec<String>,
     /// The tool's `approval.ttl` (seconds), if it sets one.
     pub ttl_secs: Option<u64>,
@@ -150,19 +156,18 @@ pub struct BrokerRequest {
     pub ledger_seq: Option<u64>,
 }
 
-/// What a receipt must be about: the gate's release and task, its trusted
-/// approvers, and each declared tool's ttl.
+/// What a receipt must be about: the gate's release, its trusted approvers,
+/// and each declared tool's ttl.
 struct Verifier {
     release: String,
-    task_id: String,
     approvers: Vec<TrustedKey>,
     ttls: BTreeMap<String, Option<u64>>,
 }
 
 impl Verifier {
-    /// Verify `envelope` for the call `fp`: with `tool` when the request is
+    /// Verify `envelope` for `task_id`'s call `fp`: with `tool` when the request is
     /// known, else for whichever declared tool it names. `Ok(tool)`.
-    fn verify(&self, fp: ToolCallFingerprint, tool: Option<&str>, envelope: &Envelope, now: &str) -> Result<String, ApprovalError> {
+    fn verify(&self, task_id: &str, fp: ToolCallFingerprint, tool: Option<&str>, envelope: &Envelope, now: &str) -> Result<String, ApprovalError> {
         let candidates: Vec<&str> = match tool {
             Some(t) => vec![t],
             None => self.ttls.keys().map(String::as_str).collect(),
@@ -173,7 +178,7 @@ impl Verifier {
                 fingerprint: fp,
                 release: &self.release,
                 tool,
-                task_id: &self.task_id,
+                task_id,
                 approvers: &self.approvers,
                 now,
             };
@@ -215,12 +220,15 @@ struct Open {
     ttl_secs: u64,
 }
 
+/// A task's call: (task id, fingerprint hex). A fingerprint covers the
+/// release, the tool and the arguments, so two tasks can share one.
+type Key = (String, String);
+
 #[derive(Default)]
 struct State {
-    /// By fingerprint hex.
-    open: HashMap<String, Open>,
-    /// Fingerprint hex -> denied until (unix seconds).
-    denied: HashMap<String, i64>,
+    open: HashMap<Key, Open>,
+    /// Denied until (unix seconds).
+    denied: HashMap<Key, i64>,
     cursor: Option<String>,
     stopped: bool,
 }
@@ -228,6 +236,8 @@ struct State {
 struct Inner {
     cfg: BrokerConfig,
     dir: PathBuf,
+    /// The implicit session's task, whose files are in `dir` itself.
+    implicit: Option<String>,
     verifier: Verifier,
     meta: Meta,
     events: Vec<Arc<dyn EventSink>>,
@@ -237,7 +247,7 @@ struct Inner {
 
 /// One request on its way to the broker.
 struct Filing {
-    hex: String,
+    key: Key,
     body: Vec<u8>,
 }
 
@@ -271,11 +281,11 @@ impl ApprovalBroker {
         let (dir, approvers) = gate
             .approvals_config()
             .ok_or("an approval broker needs the approvals directory and approver keys (--approvals, --approver-key)")?;
-        let task_id = gate
-            .task_id()
-            .ok_or("an approval broker needs a task context with a taskId (--task-context): every receipt is signed for it")?
-            .to_string();
-        let verifier = Verifier { release: gate.release().to_string(), task_id, approvers: approvers.to_vec(), ttls: gate.approval_ttls() };
+        let implicit = gate.task_id().map(str::to_string);
+        if implicit.is_none() && !gate.has_sessions() {
+            return Err("an approval broker needs a task context with a taskId (--task-context): every receipt is signed for it".into());
+        }
+        let verifier = Verifier { release: gate.release().to_string(), approvers: approvers.to_vec(), ttls: gate.approval_ttls() };
         let meta = Meta {
             release_name: gate.release_name().to_string(),
             version: gate.version().to_string(),
@@ -289,6 +299,7 @@ impl ApprovalBroker {
         let inner = Arc::new(Inner {
             cfg,
             dir: dir.to_path_buf(),
+            implicit,
             verifier,
             meta,
             events,
@@ -309,13 +320,13 @@ impl ApprovalBroker {
                 let mut s = lock(&worker.state);
                 match sent {
                     Ok(_) => {
-                        if let Some(open) = s.open.get_mut(&filing.hex) {
+                        if let Some(open) = s.open.get_mut(&filing.key) {
                             open.accepted = true;
                         }
                     }
                     Err(e) => {
                         // Not filed: the next retry files it again.
-                        s.open.remove(&filing.hex);
+                        s.open.remove(&filing.key);
                         eprintln!("warning: cloakpipe approvals: request not filed with the broker: {e}");
                     }
                 }
@@ -327,15 +338,15 @@ impl ApprovalBroker {
     /// File a request for `req` unless one is open or the call is denied.
     /// Never blocks: the request is sent on a background thread.
     pub fn submit(&self, req: BrokerRequest) -> RequestStatus {
-        let hex = req.fingerprint.hex();
+        let key = (req.task_id, req.fingerprint.hex());
         let now = chrono::Utc::now();
         let unix = now.timestamp();
         let ttl = req.ttl_secs.unwrap_or(DEFAULT_REQUEST_TTL_SECS);
         let mut s = lock(&self.inner.state);
-        if s.denied.get(&hex).is_some_and(|until| *until > unix) {
+        if s.denied.get(&key).is_some_and(|until| *until > unix) {
             return RequestStatus::Denied;
         }
-        if let Some(open) = s.open.get(&hex).filter(|o| o.expires > unix) {
+        if let Some(open) = s.open.get(&key).filter(|o| o.expires > unix) {
             return if open.accepted { RequestStatus::Pending } else { RequestStatus::Requested };
         }
         let meta = &self.inner.meta;
@@ -349,7 +360,7 @@ impl ApprovalBroker {
             "release_digest": meta.release_digest,
             "tool": req.tool,
             "approvers": req.approvers,
-            "task_id": self.inner.verifier.task_id,
+            "task_id": key.0,
             "ttl_secs": ttl,
             "requested_at": rfc3339(now),
             "expires_at": rfc3339(expires),
@@ -357,18 +368,18 @@ impl ApprovalBroker {
             "shown": Value::Object(req.shown),
         });
         let body = serde_json::to_vec(&body).unwrap_or_default();
-        s.open.insert(hex.clone(), Open { tool: req.tool, accepted: false, expires: expires.timestamp(), ttl_secs: ttl });
+        s.open.insert(key.clone(), Open { tool: req.tool, accepted: false, expires: expires.timestamp(), ttl_secs: ttl });
         drop(s);
-        if !self.queue.push(Filing { hex: hex.clone(), body }) {
-            lock(&self.inner.state).open.remove(&hex);
+        if !self.queue.push(Filing { key: key.clone(), body }) {
+            lock(&self.inner.state).open.remove(&key);
         }
         RequestStatus::Requested
     }
 
-    /// Whether an approver denied the call `hex` (fingerprint hex) and the
+    /// Whether an approver denied `task_id`'s call `hex` (fingerprint hex) and the
     /// denial holds at `now` (unix seconds).
-    pub fn is_denied(&self, hex: &str, now: i64) -> bool {
-        lock(&self.inner.state).denied.get(hex).is_some_and(|until| *until > now)
+    pub fn is_denied(&self, task_id: &str, hex: &str, now: i64) -> bool {
+        lock(&self.inner.state).denied.get(&(task_id.to_string(), hex.to_string())).is_some_and(|until| *until > now)
     }
 
     /// Fetch finished requests once and handle each (see the module docs).
@@ -395,6 +406,16 @@ impl Drop for ApprovalBroker {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Where `task_id`'s receipts and denial markers are: `dir` itself for the
+/// implicit session's task, else `<dir>/<sha256 hex of the task id>`.
+pub fn task_dir(dir: &Path, implicit: Option<&str>, task_id: &str) -> PathBuf {
+    if implicit == Some(task_id) {
+        return dir.to_path_buf();
+    }
+    let digest: String = Sha256::digest(task_id.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    dir.join(digest)
 }
 
 /// Whether a denial marker for the call `hex` holds at `now` (unix
@@ -509,41 +530,49 @@ fn handle(inner: &Inner, record: &Value, now: chrono::DateTime<chrono::Utc>) {
     }
     let fp = ToolCallFingerprint(raw);
     // Gate processes with other task contexts may share this gate at the
-    // broker: a record for another task is about their call, not ours (its
-    // receipt is signed for that task, its denial is not this task's).
-    if record["task_id"].as_str().is_some_and(|t| t != inner.verifier.task_id) {
+    // broker: a record for a task that is not ours is about their call (its
+    // receipt is signed for that task, its denial is not our task's).
+    let implicit = inner.implicit.as_deref();
+    let Some(task_id) = record["task_id"].as_str().or(implicit) else {
+        eprintln!("warning: cloakpipe approvals: a record without a task_id was ignored (the gate has several tasks)");
+        return;
+    };
+    let key: Key = (task_id.to_string(), hex.to_string());
+    let ours = implicit.is_none() || implicit == Some(task_id) || lock(&inner.state).open.contains_key(&key);
+    if !ours {
         return;
     }
+    let dir = task_dir(&inner.dir, implicit, task_id);
     let unix = now.timestamp();
     match record["status"].as_str() {
         Some("approved") => {
-            let tool = lock(&inner.state).open.get(hex).map(|o| o.tool.clone());
+            let tool = lock(&inner.state).open.get(&key).map(|o| o.tool.clone());
             let envelope = match serde_json::from_value::<Envelope>(record["envelope"].clone()) {
                 Ok(e) => e,
                 Err(_) => return mismatch(inner, tool.as_deref(), "the record carries no DSSE envelope"),
             };
-            match inner.verifier.verify(fp, tool.as_deref(), &envelope, &rfc3339(now)) {
+            match inner.verifier.verify(task_id, fp, tool.as_deref(), &envelope, &rfc3339(now)) {
                 Ok(_) => {
                     let bytes = format!("{}\n", serde_json::to_string_pretty(&envelope).unwrap_or_default());
-                    if let Err(e) = write_atomic(&inner.dir, &format!("{hex}.approval.json"), bytes.as_bytes()) {
+                    if let Err(e) = write_atomic(&dir, &format!("{hex}.approval.json"), bytes.as_bytes()) {
                         eprintln!("warning: cloakpipe approvals: cannot write a verified receipt: {e}");
                         return;
                     }
-                    let _ = std::fs::remove_file(inner.dir.join(format!("{hex}.denied.json")));
+                    let _ = std::fs::remove_file(dir.join(format!("{hex}.denied.json")));
                     let mut s = lock(&inner.state);
-                    s.open.remove(hex);
-                    s.denied.remove(hex);
+                    s.open.remove(&key);
+                    s.denied.remove(&key);
                 }
                 Err(ApprovalError::Expired) => {
                     eprintln!("warning: cloakpipe approvals: an approval arrived expired and was dropped");
-                    lock(&inner.state).open.remove(hex);
+                    lock(&inner.state).open.remove(&key);
                 }
                 Err(e) => mismatch(inner, tool.as_deref(), &e.to_string()),
             }
         }
         Some("denied") => {
             let mut s = lock(&inner.state);
-            let ttl = s.open.remove(hex).map(|o| o.ttl_secs).unwrap_or(DEFAULT_REQUEST_TTL_SECS);
+            let ttl = s.open.remove(&key).map(|o| o.ttl_secs).unwrap_or(DEFAULT_REQUEST_TTL_SECS);
             let until = match record["not_after"].as_str().and_then(parse_rfc3339) {
                 Some(t) => t.timestamp(),
                 None => unix.saturating_add(i64::try_from(ttl.min(MAX_REQUEST_SECS)).unwrap_or(0)),
@@ -552,7 +581,7 @@ fn handle(inner: &Inner, record: &Value, now: chrono::DateTime<chrono::Utc>) {
             if until <= unix {
                 return;
             }
-            s.denied.insert(hex.to_string(), until);
+            s.denied.insert(key, until);
             drop(s);
             let not_after = chrono::DateTime::from_timestamp(until, 0).map(rfc3339).unwrap_or_default();
             let marker = json!({
@@ -563,12 +592,12 @@ fn handle(inner: &Inner, record: &Value, now: chrono::DateTime<chrono::Utc>) {
                 "notAfter": not_after,
             });
             let bytes = format!("{}\n", serde_json::to_string_pretty(&marker).unwrap_or_default());
-            if let Err(e) = write_atomic(&inner.dir, &format!("{hex}.denied.json"), bytes.as_bytes()) {
+            if let Err(e) = write_atomic(&dir, &format!("{hex}.denied.json"), bytes.as_bytes()) {
                 eprintln!("warning: cloakpipe approvals: cannot write a denial marker (the denial holds in memory): {e}");
             }
         }
         Some("expired") => {
-            lock(&inner.state).open.remove(hex);
+            lock(&inner.state).open.remove(&key);
         }
         _ => eprintln!("warning: cloakpipe approvals: a record with an unknown status was ignored"),
     }
@@ -592,6 +621,10 @@ fn mismatch(inner: &Inner, tool: Option<&str>, why: &str) {
 /// Write `dir/name` via a temporary file and a rename, so the gate never
 /// reads a partial file.
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    // A task's own directory is made by its first receipt.
+    if !dir.is_dir() && dir.parent().is_some_and(Path::is_dir) {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), rand::random::<u64>()));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, dir.join(name)).inspect_err(|_| {

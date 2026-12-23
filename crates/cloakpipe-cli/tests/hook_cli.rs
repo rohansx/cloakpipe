@@ -233,3 +233,17 @@ fn example_policy_cannot_be_sidestepped_by_spelling() {
     }
     assert!(hook(home.path(), &[], &event("Bash", json!({ "command": "git push origin fix-foo" }))).stdout.is_empty());
 }
+
+/// A hook process sees one call: a limit it cannot count must not look like
+/// one it enforces.
+#[test]
+fn manifests_with_session_limits_are_refused_at_start() {
+    let home = tempfile::tempdir().unwrap();
+    for limit in ["    max_calls: 1\n", "loop: { max_steps: 1 }\n"] {
+        let m = home.path().join("limited.yaml").display().to_string();
+        std::fs::write(&m, format!("release: r\nversion: \"1\"\ntools:\n  Bash:\n    args: {{ command: {{ type: string, max_len: 80 }} }}\n{limit}")).unwrap();
+        let o = hook_with(home.path(), &m, &event("Bash", json!({ "command": "ls" })));
+        assert_eq!(o.status.code(), Some(2), "{limit}: {o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("max_calls"), "{o:?}");
+    }
+}

@@ -9,6 +9,7 @@
 //! and, with the opt-in PII transform, masking PII in calls and rehydrating
 //! results.
 
+pub mod admin;
 pub mod capture;
 mod catalog;
 pub mod http;
@@ -16,7 +17,7 @@ pub mod proxy;
 pub mod servers;
 pub mod tools_lock;
 // The decision logic, at the paths it had before it was a crate of its own.
-pub use cloakpipe_gate::{broker, events, gate, operations};
+pub use cloakpipe_gate::{broker, events, gate, operations, session};
 pub use events::{
     DecisionRecord, EventKind, EventSink, GateEvent, JsonlSink, NoopSink, OtelConfig, OtelSink, WebhookConfig, WebhookFormat, WebhookSink,
     EVENT_SCHEMA,
@@ -25,7 +26,7 @@ pub use gate::{ApprovalRequest, ApprovedCall, Authorization, Denial, GateConfigE
 pub use cloakpipe_policy::{Counters, PolicyEngine};
 pub use proxy::{
     flush_events, reconcile_operation, run_proxy, run_proxy_io, run_servers, run_servers_io, run_upstream_io, stable_ids, Action, DecisionLog,
-    Interceptor, PiiTransform, ProxyContext, Upstream, UpstreamTransport, DEFAULT_SERVER, EVENT_FLUSH, RECONCILE_REQUIRED, TOOL_REFUSED,
+    Interceptor, PiiTransform, ProxyContext, Upstream, UpstreamTransport, DEFAULT_SERVER, EVENT_FLUSH, RECONCILE_REQUIRED, SESSION_ENV, TOOL_REFUSED,
     UPSTREAM_UNAVAILABLE,
 };
 pub use capture::Capture;

@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -102,8 +102,7 @@ impl StdioServer {
             bail!("server {}: the gate lists and pins stdio servers only (not an MCP server over HTTP, yet)", upstream.name);
         };
         anyhow::ensure!(!command.is_empty(), "the command of server {} is empty", upstream.name);
-        let mut child = Command::new(&command[0])
-            .args(&command[1..])
+        let mut child = crate::proxy::upstream_command(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit()) // server logs pass through to our stderr

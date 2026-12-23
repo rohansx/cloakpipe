@@ -12,6 +12,10 @@
 //!   `DELETE /mcp` ends a session. `GET /mcp` is `405`: there is no
 //!   server-to-client stream, so upstream notifications and requests that
 //!   answer no agent request (progress, logging, `list_changed`) are dropped.
+//! - A gate with explicit sessions ([`crate::admin`]) takes an `initialize`
+//!   only with a live session's token in `CloakPipe-Session` (`403`
+//!   otherwise): the `Mcp-Session-Id` it issues is bound to that session for
+//!   good, and every message under it is decided for that session.
 //! - `GET /health` reports the release name, digest and mode (no token
 //!   needed) and, to a caller `/mcp` would admit, the declared tools.
 //! - An `Origin` header must be a loopback origin or the listener's own
@@ -42,21 +46,25 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::proxy::{flush_events, write_line, Action, Interceptor, ProxyContext, Upstream, UpstreamTransport, DEFAULT_SERVER, EVENT_FLUSH, UPSTREAM_UNAVAILABLE};
+use crate::proxy::{flush_events, upstream_command, write_line, Action, Interceptor, ProxyContext, Upstream, UpstreamTransport, DEFAULT_SERVER, EVENT_FLUSH, TOOL_REFUSED, UPSTREAM_UNAVAILABLE};
+use crate::gate::Denial;
 use crate::servers::{StdioServer, DISCOVERY_TIMEOUT};
 use crate::tools_lock::ToolsLock;
 
 /// The session header (both sides).
 const SESSION: &str = "mcp-session-id";
+/// The header an agent presents its session token in (docs/SESSIONS.md): on
+/// `initialize`, and on every `/decide`.
+const SESSION_TOKEN: &str = "cloakpipe-session";
 /// The negotiated protocol version, sent after `initialize` (client side).
 const PROTOCOL_VERSION: &str = "mcp-protocol-version";
 /// How long one upstream exchange may take, SSE stream included.
@@ -401,8 +409,7 @@ impl StdioLink {
     /// runs once its output ends (it exited).
     fn start(command: &[String], deliver: Deliver, closed: Closed) -> Result<Self> {
         anyhow::ensure!(!command.is_empty(), "upstream MCP command is empty");
-        let mut child = Command::new(&command[0])
-            .args(&command[1..])
+        let mut child = upstream_command(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -476,20 +483,24 @@ impl StdioLink {
 
 // ── upstream side: the agent framework's own tools (`--decide`) ─────────
 
-/// The most calls that wait for their outcome at once.
+/// The most calls of one session that wait for their outcome at once.
 const MAX_AWAITING: usize = 10_000;
+/// And of all sessions: sessions come and go, and what they leave must not
+/// grow without bound.
+const MAX_AWAITING_ALL: usize = 10 * MAX_AWAITING;
 
 /// The upstream behind `POST /decide`: there is no MCP server. A
 /// `tools/call` the gate forwards is held until `POST /outcome` reports
 /// what the framework's tool returned, which becomes the upstream's reply
 /// (so the ledger records the outcome, and a side-effecting call left
-/// without one is `unknown` at shutdown). At [`MAX_AWAITING`] calls the
-/// oldest is given up as never answered, so a framework that reports no
-/// outcomes cannot grow this without bound.
+/// without one is `unknown` at shutdown). At [`MAX_AWAITING`] calls of a
+/// session its oldest is given up as never answered, so a framework that
+/// reports no outcomes cannot grow this without bound, nor push out another
+/// session's calls.
 pub(crate) struct DeferredLink {
-    /// The ids of the calls awaiting their outcome, oldest first.
-    // ponytail: linear search, at most MAX_AWAITING ids; an ordered map if the cap grows.
-    pending: Mutex<VecDeque<u64>>,
+    /// The calls awaiting their outcome, oldest first: id and session.
+    // ponytail: linear search, at most MAX_AWAITING_ALL calls; a queue per session if that shows.
+    pending: Mutex<VecDeque<(u64, Option<Arc<str>>)>>,
     deliver: Deliver,
 }
 
@@ -498,24 +509,30 @@ impl DeferredLink {
         Self { pending: Mutex::new(VecDeque::new()), deliver }
     }
 
-    /// Hold a forwarded call (`/decide` sends nothing but `tools/call`s).
+    /// Hold a forwarded call of no explicit session.
     fn send(&self, message: String) {
-        let Some(n) = serde_json::from_str::<Value>(&message).ok().and_then(|m| m.get("id").and_then(Value::as_u64)) else {
+        self.hold(None, &message);
+    }
+
+    /// Hold a forwarded call of `session`'s (`/decide` sends nothing but
+    /// `tools/call`s).
+    fn hold(&self, session: Option<&str>, message: &str) {
+        let Some(n) = serde_json::from_str::<Value>(message).ok().and_then(|m| m.get("id").and_then(Value::as_u64)) else {
             return;
         };
-        let oldest = {
+        let given_up = {
             let Ok(mut p) = self.pending.lock() else { return };
-            p.push_back(n);
-            if p.len() > MAX_AWAITING { p.front().copied() } else { None }
+            p.push_back((n, session.map(Arc::from)));
+            over_cap(&p, session, MAX_AWAITING, MAX_AWAITING_ALL)
         };
-        if let Some(oldest) = oldest {
-            self.settle(oldest, Err("no outcome was reported and too many calls await one".into()));
+        if let Some(n) = given_up {
+            self.settle(n, Err("no outcome was reported and too many calls await one".into()));
         }
     }
 
     /// Whether call `n` was forwarded and awaits its outcome.
     fn holds(&self, n: u64) -> bool {
-        self.pending.lock().map(|p| p.contains(&n)).unwrap_or(false)
+        self.pending.lock().map(|p| p.iter().any(|(x, _)| *x == n)).unwrap_or(false)
     }
 
     /// The outcome of call `n`: `Ok(result)` is the tool's MCP result
@@ -523,7 +540,7 @@ impl DeferredLink {
     /// (a timeout, a crash): the call fails closed, `unknown` if it has
     /// side effects. `false` when `n` is not awaiting an outcome.
     fn settle(&self, n: u64, outcome: Result<Value, String>) -> bool {
-        let held = self.pending.lock().ok().and_then(|mut p| p.iter().position(|&x| x == n).and_then(|i| p.remove(i)));
+        let held = self.pending.lock().ok().and_then(|mut p| p.iter().position(|(x, _)| *x == n).and_then(|i| p.remove(i)));
         if held.is_none() {
             return false;
         }
@@ -535,6 +552,23 @@ impl DeferredLink {
         (self.deliver)(incoming);
         true
     }
+}
+
+/// The call to give up once `session` holds more than `each`, or all do more
+/// than `all`: the session's oldest, or that of the session holding most.
+fn over_cap(pending: &VecDeque<(u64, Option<Arc<str>>)>, session: Option<&str>, each: usize, all: usize) -> Option<u64> {
+    let oldest = |of: Option<&str>| pending.iter().find(|(_, s)| s.as_deref() == of).map(|(n, _)| *n);
+    if pending.iter().filter(|(_, s)| s.as_deref() == session).count() > each {
+        return oldest(session);
+    }
+    if pending.len() <= all {
+        return None;
+    }
+    let mut held: HashMap<Option<&str>, usize> = HashMap::new();
+    for (_, s) in pending {
+        *held.entry(s.as_deref()).or_default() += 1;
+    }
+    held.into_iter().max_by_key(|(_, n)| *n).and_then(|(s, _)| oldest(s))
 }
 
 enum Link {
@@ -669,7 +703,9 @@ impl Dispatch {
 struct Hub {
     dispatch: Arc<Dispatch>,
     next_id: AtomicU64,
-    sessions: Mutex<HashSet<String>>,
+    /// `Mcp-Session-Id` -> the id of the session it is bound to (`None`: the
+    /// implicit one).
+    sessions: Mutex<HashMap<String, Option<String>>>,
     token: Option<String>,
     health: Value,
     /// `--decide`: the framework's own tools, behind `/decide` and `/outcome`.
@@ -834,7 +870,7 @@ where
     let hub = Arc::new(Hub {
         dispatch: dispatch.clone(),
         next_id: AtomicU64::new(1),
-        sessions: Mutex::new(HashSet::new()),
+        sessions: Mutex::new(HashMap::new()),
         token: config.token,
         health,
         deferred,
@@ -902,35 +938,55 @@ impl Hub {
     /// `/outcome` request.
     fn admit(&self, headers: &HeaderMap) -> Result<(), Box<Response>> {
         if let Some(token) = &self.token {
-            let given = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split_once(' '))
-                // The scheme is case-insensitive (RFC 9110 11.1).
-                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-                .map(|(_, token)| token.trim());
-            if !given.is_some_and(|g| constant_time_eq(g.as_bytes(), token.as_bytes())) {
-                let mut resp = rpc_error(StatusCode::UNAUTHORIZED, "Unauthorized: a bearer token is required");
-                resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                return Err(Box::new(resp));
-            }
+            check_bearer(headers, token)?;
         }
-        if !origin_allowed(headers) {
-            return Err(Box::new(rpc_error(StatusCode::FORBIDDEN, "Forbidden: origin not allowed")));
-        }
-        Ok(())
+        check_origin(headers)
     }
 
-    /// A live session from the request's header: `Err` is the response.
-    fn session(&self, headers: &HeaderMap) -> Result<String, Box<Response>> {
+    /// A live MCP session from the request's header, and the session it is
+    /// bound to: `Err` is the response.
+    fn session(&self, headers: &HeaderMap) -> Result<(String, Option<String>), Box<Response>> {
         let Some(session) = headers.get(SESSION).and_then(|v| v.to_str().ok()) else {
             return Err(Box::new(rpc_error(StatusCode::BAD_REQUEST, "Bad Request: the Mcp-Session-Id header is required")));
         };
-        if !self.sessions.lock().map(|s| s.contains(session)).unwrap_or(false) {
-            return Err(Box::new(rpc_error(StatusCode::NOT_FOUND, "Session not found")));
+        match self.sessions.lock().ok().and_then(|s| s.get(session).cloned()) {
+            Some(bound) => Ok((session.to_string(), bound)),
+            None => Err(Box::new(rpc_error(StatusCode::NOT_FOUND, "Session not found"))),
         }
-        Ok(session.to_string())
     }
+}
+
+/// `Authorization: Bearer <token>`, or the `401` to answer with.
+pub(crate) fn check_bearer(headers: &HeaderMap, token: &str) -> Result<(), Box<Response>> {
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        // The scheme is case-insensitive (RFC 9110 11.1).
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim());
+    if given.is_some_and(|g| constant_time_eq(g.as_bytes(), token.as_bytes())) {
+        return Ok(());
+    }
+    let mut resp = rpc_error(StatusCode::UNAUTHORIZED, "Unauthorized: a bearer token is required");
+    resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    Err(Box::new(resp))
+}
+
+pub(crate) fn check_origin(headers: &HeaderMap) -> Result<(), Box<Response>> {
+    if origin_allowed(headers) {
+        return Ok(());
+    }
+    Err(Box::new(rpc_error(StatusCode::FORBIDDEN, "Forbidden: origin not allowed")))
+}
+
+/// The id of the session the request presents a token for (`None`: the
+/// implicit one).
+async fn presented_session(hub: &Arc<Hub>, headers: &HeaderMap) -> Result<Option<String>, Denial> {
+    // A header that is not text is no token, not no header.
+    let token = headers.get(SESSION_TOKEN).map(|v| v.to_str().unwrap_or_default().to_string());
+    let hub = hub.clone();
+    tokio::task::spawn_blocking(move || hub.dispatch.interceptor.session_for(token.as_deref())).await.unwrap_or(Err(Denial::FailClosed))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -951,6 +1007,21 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
         return true;
     }
     headers.get(header::HOST).and_then(|h| h.to_str().ok()).is_some_and(|h| h.eq_ignore_ascii_case(authority))
+}
+
+/// The answer to an `initialize` without a live session's token.
+fn session_refused(request: Option<&Value>, denial: &Denial) -> Response {
+    let code = denial.code();
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": request.and_then(|r| r.get("id")),
+        "error": {
+            "code": TOOL_REFUSED,
+            "message": format!("refused by CloakPipe: {code} (the CloakPipe-Session header must carry a live session's token)"),
+            "data": { "reason": code },
+        },
+    });
+    plain_json(StatusCode::FORBIDDEN, body)
 }
 
 async fn get_health(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
@@ -978,7 +1049,7 @@ async fn delete_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response
         return *resp;
     }
     match hub.session(&headers) {
-        Ok(session) => {
+        Ok((session, _)) => {
             if let Ok(mut s) = hub.sessions.lock() {
                 s.remove(&session);
             }
@@ -986,6 +1057,28 @@ async fn delete_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response
         }
         Err(resp) => *resp,
     }
+}
+
+/// Decide a message of `session`'s and `send` what is forwarded, in one step
+/// that a caller hanging up cannot split: a call recorded as forwarded is
+/// sent. The answer is a direct one (a refusal, a replayed result), if any.
+async fn decide(
+    hub: Arc<Hub>,
+    session: Option<String>,
+    line: String,
+    send: impl Fn(&Hub, String, String) + Send + 'static,
+) -> Result<Option<String>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let mut direct = None;
+        for action in hub.dispatch.interceptor.on_agent_line_in(session.as_deref(), &line) {
+            match action {
+                Action::ToAgent(reply) => direct = direct.or(Some(reply)),
+                Action::ToUpstream { server, message } => send(&hub, server, message),
+            }
+        }
+        direct
+    })
+    .await
 }
 
 async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -996,11 +1089,14 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
     let mut parsed: Option<Value> = serde_json::from_str(&text).ok();
     let method = parsed.as_ref().and_then(|v| v.get("method")).and_then(Value::as_str).map(str::to_string);
     let initialize = method.as_deref() == Some("initialize");
-    let session = if initialize {
-        None
+    let (session, bound) = if initialize {
+        match presented_session(&hub, &headers).await {
+            Ok(bound) => (None, bound),
+            Err(denial) => return session_refused(parsed.as_ref(), &denial),
+        }
     } else {
         match hub.session(&headers) {
-            Ok(session) => Some(session),
+            Ok((session, bound)) => (Some(session), bound),
             Err(resp) => return *resp,
         }
     };
@@ -1037,22 +1133,10 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
         _ => (text, None),
     };
     let decided = {
-        let hub = hub.clone();
-        tokio::task::spawn_blocking(move || hub.dispatch.interceptor.on_agent_line(&line)).await
+        let (hub, bound) = (hub.clone(), bound.clone());
+        decide(hub, bound, line, |hub, server, message| hub.dispatch.send(&server, message)).await
     };
-    let actions = match decided {
-        Ok(actions) => actions,
-        Err(_) => return rpc_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error"),
-    };
-    // A direct answer (a refusal, a replayed result) is this POST's reply.
-    let mut direct = None;
-    for action in actions {
-        match action {
-            Action::ToAgent(reply) if direct.is_none() => direct = Some(reply),
-            Action::ToAgent(_) => tracing::debug!("a second direct answer; dropped"),
-            Action::ToUpstream { server, message } => hub.dispatch.send(&server, message),
-        }
-    }
+    let Ok(direct) = decided else { return rpc_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal error") };
     let reply = match (direct, waiting) {
         (Some(reply), None) => reply,
         (Some(reply), Some((n, original, _))) => {
@@ -1086,7 +1170,7 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
     let issued = if initialize && serde_json::from_str::<Value>(&reply).is_ok_and(|r| r.get("result").is_some()) {
         let session = uuid::Uuid::new_v4().simple().to_string();
         if let Ok(mut s) = hub.sessions.lock() {
-            s.insert(session.clone());
+            s.insert(session.clone(), bound);
         }
         Some(session)
     } else {
@@ -1097,7 +1181,7 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
 
 // ── agent side: `/decide` and `/outcome` (`--decide`) ───────────────────
 
-fn plain_json(status: StatusCode, body: Value) -> Response {
+pub(crate) fn plain_json(status: StatusCode, body: Value) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
@@ -1146,18 +1230,12 @@ async fn post_decide(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Byte
     let mode = hub.health.get("mode").cloned();
     let call = serde_json::json!({ "jsonrpc": "2.0", "id": n, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
     let line = call.to_string();
-    // Decided and held in one step, which a caller that hangs up cannot split.
-    let decided = tokio::task::spawn_blocking(move || {
-        let mut direct = None;
-        for action in hub.dispatch.interceptor.on_agent_line(&line) {
-            match action {
-                Action::ToAgent(reply) => direct = direct.or(Some(reply)),
-                Action::ToUpstream { server, message } => hub.dispatch.send(&server, message),
-            }
-        }
-        direct
-    })
-    .await;
+    // Without a live session the call is refused by the gate, on the record.
+    let session = presented_session(&hub, &headers).await.unwrap_or_else(|_| Some(String::new()));
+    let decided = {
+        let (deferred, holder) = (deferred.clone(), session.clone());
+        decide(hub, session, line, move |_, _, message| deferred.hold(holder.as_deref(), &message)).await
+    };
     let Ok(direct) = decided else {
         return plain_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1304,6 +1382,22 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&failed[0]).unwrap()["id"], 0);
         assert!(!link.holds(1) && link.holds(2) && link.holds(max + 1));
         assert!(!link.settle(0, Ok(Value::Null)), "a late outcome settles nothing");
+    }
+
+    #[test]
+    fn a_session_pushes_out_its_own_calls_only() {
+        let link = DeferredLink::new(Arc::new(|_| {}));
+        let call = |n: u64| serde_json::json!({ "id": n, "method": "tools/call" }).to_string();
+        link.hold(Some("ses_a"), &call(0));
+        for n in 1..=MAX_AWAITING as u64 + 1 {
+            link.hold(Some("ses_b"), &call(n));
+        }
+        assert!(link.holds(0), "the other session's");
+        assert!(!link.holds(1) && link.holds(2));
+        // The bound on all of them falls on the session that holds most.
+        let pending: VecDeque<_> = [(1, "a"), (2, "b"), (3, "b"), (4, "c")].map(|(n, s)| (n, Some(Arc::from(s)))).into();
+        assert_eq!(over_cap(&pending, Some("c"), 2, 4), None);
+        assert_eq!(over_cap(&pending, Some("c"), 2, 3), Some(2));
     }
 
     #[test]

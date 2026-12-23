@@ -81,16 +81,18 @@ use cloakpipe_receipt::dsse::{Envelope, TrustedKey};
 use cloakpipe_receipt::dsse::parse_rfc3339;
 use cloakpipe_release::action::{derive_idempotent_operation_id, derive_operation_id, fingerprint, ToolCallFingerprint};
 use cloakpipe_release::contract::{self, ToolContract, ToolRule, ViolationCode};
-use cloakpipe_release::v1::Manifest;
+use cloakpipe_release::v1::{Limits, Manifest};
 use cloakpipe_release::{AgentRelease, Reference, ReleaseHash};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::broker::{denial_in_force, ApprovalBroker, BrokerRequest, RequestStatus};
+use crate::broker::{denial_in_force, task_dir, ApprovalBroker, BrokerRequest, RequestStatus};
 use crate::operations::OperationStore;
+use crate::session::{Call, Session, SessionError, SessionStore, IMPLICIT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateMode {
@@ -168,6 +170,23 @@ pub enum Denial {
     /// No upstream server serves this tool (several servers): refused in
     /// shadow mode too, as there is nowhere to send it.
     ToolUnavailable,
+    /// The call names no live session of this release (unknown, closed,
+    /// expired, or none where one is needed): refused in shadow mode too, as
+    /// there is no task to decide it against.
+    SessionInvalid,
+    /// The session has made as many calls as it may (`loop.max_steps`, a
+    /// tool's `max_calls`, its own `max_steps` or its parent's).
+    BudgetExceeded,
+    /// The session made the same call more than `loop.max_repeats` times.
+    LoopDetected,
+}
+
+/// What charging a session for a call came to.
+pub struct Charge {
+    /// To withdraw it with ([`ToolGate::uncharge`]).
+    pub id: Option<String>,
+    /// The limit reached, and whether it holds in shadow mode too.
+    pub refusal: Option<(Denial, bool)>,
 }
 
 impl Denial {
@@ -199,6 +218,9 @@ impl Denial {
             Denial::FailClosed => "fail_closed".into(),
             Denial::ToolDrift { .. } => "tool_drift".into(),
             Denial::ToolUnavailable => "tool_unavailable".into(),
+            Denial::SessionInvalid => "session_invalid".into(),
+            Denial::BudgetExceeded => "budget_exceeded".into(),
+            Denial::LoopDetected => "loop_detected".into(),
         }
     }
 
@@ -327,6 +349,8 @@ pub enum GateConfigError {
     /// The manifest references a Cedar policy that was not loaded
     /// ([`ToolGate::with_policy`]).
     PolicyNotLoaded,
+    /// A task context (an implicit session) with explicit sessions.
+    TaskContextWithSessions,
 }
 
 impl std::fmt::Display for GateConfigError {
@@ -350,6 +374,10 @@ impl std::fmt::Display for GateConfigError {
             GateConfigError::PolicyNotLoaded => {
                 write!(f, "the manifest references a Cedar policy, which was not loaded with its counter store")
             }
+            GateConfigError::TaskContextWithSessions => write!(
+                f,
+                "a gate with sessions takes no task context (--task-context): a call without a session would be decided against it"
+            ),
         }
     }
 }
@@ -360,6 +388,13 @@ impl std::error::Error for GateConfigError {}
 struct PolicyState {
     engine: PolicyEngine,
     counters: Mutex<Counters>,
+}
+
+/// Explicit sessions: with these there is no implicit one.
+struct Sessions {
+    store: Mutex<SessionStore>,
+    /// The session of every call that names none (a stdio gate's).
+    bound: Option<String>,
 }
 
 /// What Cedar said about a call that passed its contract.
@@ -402,8 +437,15 @@ pub struct ToolGate {
     contracts_loaded: bool,
     /// Tool name -> its rules (from the v1 manifest or a bound contract).
     rules: BTreeMap<String, ToolRule>,
-    /// The trusted task context (never from MCP messages).
-    task: Option<Value>,
+    /// The implicit session: the task context the gate was started with
+    /// (never from MCP messages).
+    implicit: Session,
+    /// Explicit sessions, instead of the implicit one.
+    sessions: Option<Sessions>,
+    /// What one session may do (the manifest's).
+    limits: Limits,
+    /// The implicit session's calls, once one is counted.
+    usage: Mutex<Option<SessionStore>>,
     /// Approval receipts; `None`: every approval-gated call is refused.
     approvals: Option<Approvals>,
     /// Where approval requests are filed, if anywhere.
@@ -449,7 +491,10 @@ impl ToolGate {
             contracts_loaded: contract_refs.is_empty(),
             contract_refs,
             rules: BTreeMap::new(),
-            task: None,
+            implicit: Session::default(),
+            sessions: None,
+            limits: Limits::default(),
+            usage: Mutex::new(None),
             approvals: None,
             broker: None,
             operations: None,
@@ -476,7 +521,10 @@ impl ToolGate {
             contract_refs: BTreeSet::new(),
             contracts_loaded: true,
             rules: manifest.tools().clone(),
-            task: None,
+            implicit: Session::default(),
+            sessions: None,
+            limits: manifest.limits().clone(),
+            usage: Mutex::new(None),
             approvals: None,
             broker: None,
             operations: None,
@@ -491,8 +539,113 @@ impl ToolGate {
         if task.as_ref().is_some_and(|t| !t.is_object()) {
             return Err(GateConfigError::TaskContextNotObject);
         }
-        self.task = task;
+        self.implicit = Session { id: None, task, exhausted: None };
         Ok(self)
+    }
+
+    /// Take explicit sessions, from `store`: every call must then name a live
+    /// one. `bound` is the session of the calls that name none (a stdio
+    /// gate's only session). Not with a task context.
+    pub fn with_sessions(mut self, store: SessionStore, bound: Option<String>) -> Result<Self, GateConfigError> {
+        if self.implicit.task.is_some() {
+            return Err(GateConfigError::TaskContextWithSessions);
+        }
+        self.sessions = Some(Sessions { store: Mutex::new(store), bound });
+        Ok(self)
+    }
+
+    /// Whether calls name explicit sessions.
+    pub fn has_sessions(&self) -> bool {
+        self.sessions.is_some()
+    }
+
+    /// The session every call that names none belongs to.
+    pub fn bound_session(&self) -> Option<&str> {
+        self.sessions.as_ref()?.bound.as_deref()
+    }
+
+    /// The session a call naming `id` is decided for at `now` (unix
+    /// seconds), read anew each time. Without explicit sessions, the implicit
+    /// one, and a call naming any is refused: its limits would not apply.
+    pub fn session(&self, id: Option<&str>, now: i64) -> Result<Cow<'_, Session>, Denial> {
+        let Some(sessions) = &self.sessions else {
+            if id.is_some() {
+                return Err(Denial::SessionInvalid);
+            }
+            let usage = self.usage.lock().map_err(|_| Denial::FailClosed)?;
+            let Some(store) = &*usage else { return Ok(Cow::Borrowed(&self.implicit)) };
+            let s = store.live(IMPLICIT, &self.release_name, now).map_err(store_failed)?.ok_or(Denial::FailClosed)?;
+            return Ok(Cow::Owned(Session { exhausted: s.exhausted(), ..self.implicit.clone() }));
+        };
+        let id = id.or(sessions.bound.as_deref()).ok_or(Denial::SessionInvalid)?;
+        let store = sessions.store.lock().map_err(|_| Denial::FailClosed)?;
+        let s = store.live(id, &self.release_name, now).map_err(store_failed)?.ok_or(Denial::SessionInvalid)?;
+        Ok(Cow::Owned(Session { exhausted: s.exhausted(), id: Some(s.id), task: Some(s.task) }))
+    }
+
+    /// Run `f` on the store that counts `session`'s calls, for a call to
+    /// `tool`; `None`: nothing limits it.
+    fn counted<T>(
+        &self,
+        session: &Session,
+        tool: &str,
+        arguments: Option<&Value>,
+        now: &str,
+        f: impl FnOnce(&mut SessionStore, &str, &Call<'_>) -> Result<T, SessionError>,
+    ) -> Result<Option<T>, Denial> {
+        if session.id.is_none() && self.limits.is_empty() {
+            return Ok(None);
+        }
+        let release: ReleaseHash = self.release.parse().map_err(|_| Denial::FailClosed)?;
+        let fp = same_call(&release, tool, arguments);
+        let call = Call { release: &self.release_name, tool, fingerprint: &fp.0, limits: &self.limits, now: unix(now)? };
+        match (&session.id, &self.sessions) {
+            (Some(id), Some(sessions)) => {
+                let mut store = sessions.store.lock().map_err(|_| Denial::FailClosed)?;
+                f(&mut store, id, &call).map(Some).map_err(store_failed)
+            }
+            (None, None) => {
+                let mut usage = self.usage.lock().map_err(|_| Denial::FailClosed)?;
+                if usage.is_none() {
+                    *usage = Some(SessionStore::implicit(&self.release_name).map_err(store_failed)?);
+                }
+                let store = usage.as_mut().ok_or(Denial::FailClosed)?;
+                f(store, IMPLICIT, &call).map(Some).map_err(store_failed)
+            }
+            // A session this gate cannot count.
+            _ => Err(Denial::SessionInvalid),
+        }
+    }
+
+    /// Charge `session` for a call about to be forwarded. Every forwarded
+    /// call must be charged, and one that is not sent after all withdrawn
+    /// with [`Self::uncharge`]. A store failure is an error in both modes: an
+    /// uncounted call could slip past a limit.
+    pub fn charge(&self, session: &Session, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Charge, Denial> {
+        let enforce = self.mode == GateMode::Enforce;
+        let charged = self.counted(session, tool, arguments, now, |store, id, call| store.charge(id, call, enforce))?;
+        let Some((id, finding)) = charged else { return Ok(Charge { id: None, refusal: None }) };
+        let refused = id.is_none();
+        Ok(Charge { id, refusal: finding.map(|d| (d, refused)) })
+    }
+
+    /// Withdraw a charge for a call that was not forwarded.
+    pub fn uncharge(&self, session: &Session, charge: &str) {
+        let done = match (&session.id, &self.sessions) {
+            (Some(_), Some(s)) => s.store.lock().ok().map(|s| s.uncharge(charge)),
+            _ => self.usage.lock().ok().and_then(|s| s.as_ref().map(|s| s.uncharge(charge))),
+        };
+        if let Some(Err(e)) = done {
+            // Over-counting is the safe direction: log and go on.
+            tracing::warn!(error = %e, "could not withdraw a charge");
+        }
+    }
+
+    /// The id of the live session `token` is for.
+    pub fn resolve_session(&self, token: &str, now: i64) -> Result<String, Denial> {
+        let sessions = self.sessions.as_ref().ok_or(Denial::SessionInvalid)?;
+        let store = sessions.store.lock().map_err(|_| Denial::FailClosed)?;
+        store.resolve(token, &self.release_name, now).map_err(store_failed)?.ok_or(Denial::SessionInvalid)
     }
 
     /// Load the manifest's Cedar policy, with `counters` for its
@@ -545,7 +698,7 @@ impl ToolGate {
     }
 
     /// Evaluate the Cedar policy for a call that passed its contract.
-    fn evaluate_policy(&self, tool: &str, arguments: Option<&Value>, now: &str) -> Result<PolicyVerdict, Denial> {
+    fn evaluate_policy(&self, session: &Session, tool: &str, arguments: Option<&Value>, now: &str) -> Result<PolicyVerdict, Denial> {
         let Some(policy) = &self.policy else {
             return if self.policy_source.is_some() { Err(Denial::FailClosed) } else { Ok(PolicyVerdict::Allow) };
         };
@@ -564,7 +717,7 @@ impl ToolGate {
             tool,
             fingerprint: &fp,
             args: arguments,
-            task: self.task.as_ref(),
+            task: session.task.as_ref(),
             counters: &counters,
             now_unix,
         };
@@ -637,7 +790,7 @@ impl ToolGate {
             return Err(GateConfigError::NotSupplied { policy_ref: missing.clone() });
         }
         self.rules = by_tool;
-        self.task = task;
+        self.implicit = Session { id: None, task, exhausted: None };
         self.contracts_loaded = true;
         Ok(self)
     }
@@ -683,14 +836,20 @@ impl ToolGate {
     /// `approval.show` values. `None` without a broker or when the call
     /// needs no approval.
     pub fn request_approval(&self, tool: &str, arguments: Option<&Value>, ledger_seq: Option<u64>) -> Option<RequestStatus> {
+        self.request_approval_in(&self.implicit, tool, arguments, ledger_seq)
+    }
+
+    /// [`Self::request_approval`] for a call of `session`'s.
+    pub fn request_approval_in(&self, session: &Session, tool: &str, arguments: Option<&Value>, ledger_seq: Option<u64>) -> Option<RequestStatus> {
         let broker = self.broker.as_ref()?;
-        let req = self.approval_request(tool, arguments)?;
+        let req = self.approval_request_in(session, tool, arguments)?;
         let rule = self.rules.get(tool)?;
         let release: ReleaseHash = self.release.parse().ok()?;
         let approval = rule.approval.as_ref();
         Some(broker.submit(BrokerRequest {
             fingerprint: fingerprint(&release, tool, arguments.unwrap_or(&Value::Null)),
             tool: tool.to_string(),
+            task_id: session.task_id()?.to_string(),
             approvers: req.approvers,
             ttl_secs: approval.and_then(|a| a.ttl_secs),
             shown: approval.map(|a| a.shown(arguments)).unwrap_or_default(),
@@ -781,9 +940,14 @@ impl ToolGate {
     /// The routes are the manifest's `approvers`, then the `@approval`
     /// values of the Cedar permits that hold now.
     pub fn approval_request(&self, tool: &str, arguments: Option<&Value>) -> Option<ApprovalRequest> {
+        self.approval_request_in(&self.implicit, tool, arguments)
+    }
+
+    /// [`Self::approval_request`] for a call of `session`'s.
+    pub fn approval_request_in(&self, session: &Session, tool: &str, arguments: Option<&Value>) -> Option<ApprovalRequest> {
         let rule = self.rules.get(tool).filter(|_| self.tools.contains(tool))?;
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let verdict = self.evaluate_policy(tool, arguments, &now).ok()?;
+        let verdict = self.evaluate_policy(session, tool, arguments, &now).ok()?;
         let approvers = self.approval_needed(rule, arguments, &verdict)?;
         let release: ReleaseHash = self.release.parse().ok()?;
         let fp = fingerprint(&release, tool, arguments.unwrap_or(&Value::Null));
@@ -804,6 +968,15 @@ impl ToolGate {
     /// [`Self::check`], also returning what the call was allowed on (its
     /// approval receipt, when the contract requires one).
     pub fn authorize(&self, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Authorization, Denial> {
+        self.authorize_in(&self.implicit, tool, arguments, now)
+    }
+
+    /// [`Self::authorize`] for a call of `session`'s: decided against its
+    /// task context, and on its own approvals only.
+    pub fn authorize_in(&self, session: &Session, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Authorization, Denial> {
+        if let Some(denial) = &session.exhausted {
+            return Err(denial.clone());
+        }
         if !self.tools.contains(tool) {
             return Err(Denial::UndeclaredTool);
         }
@@ -816,13 +989,22 @@ impl ToolGate {
         }
         let Some(rule) = self.rules.get(tool) else { return Ok(Authorization::default()) };
         // Contract, then Cedar, then approval: the first refusal wins.
-        rule.check(arguments, self.task.as_ref())?;
-        let verdict = self.evaluate_policy(tool, arguments, now)?;
+        rule.check(arguments, session.task.as_ref())?;
+        let verdict = self.evaluate_policy(session, tool, arguments, now)?;
         let needs_approval = self.approval_needed(rule, arguments, &verdict).is_some();
         let raw = arguments;
         let arguments = arguments.unwrap_or(&Value::Null);
-        let approval = if needs_approval { Some(self.approve(rule, tool, arguments, now)?) } else { None };
-        let operation = if rule.side_effect { Some(self.operation_key(rule, tool, raw, approval.as_ref())?) } else { None };
+        let approval = match needs_approval.then(|| self.approve(session, rule, tool, arguments, now)).transpose() {
+            // Nobody should be asked to approve a call with no budget left.
+            // Refused either way: `charge` is what holds the limit.
+            Err(Denial::ApprovalRequired) => {
+                let spent = self.counted(session, tool, raw, now, |store, id, call| store.limit_reached(id, call));
+                let spent = matches!(spent, Ok(Some(Some(Denial::BudgetExceeded))));
+                return Err(if spent { Denial::BudgetExceeded } else { Denial::ApprovalRequired });
+            }
+            approval => approval?,
+        };
+        let operation = if rule.side_effect { Some(self.operation_key(session, rule, tool, raw, approval.as_ref())?) } else { None };
         Ok(Authorization { approval, operation })
     }
 
@@ -863,6 +1045,11 @@ impl ToolGate {
     /// receipt's `operationId` when a receipt for this call verifies, else the
     /// derived id.
     pub fn operation(&self, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Option<OperationKey>, Denial> {
+        self.operation_in(&self.implicit, tool, arguments, now)
+    }
+
+    /// [`Self::operation`] for a call of `session`'s.
+    pub fn operation_in(&self, session: &Session, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Option<OperationKey>, Denial> {
         let Some(rule) = self.rules.get(tool) else { return Ok(None) };
         if !rule.side_effect {
             return Ok(None);
@@ -870,10 +1057,10 @@ impl ToolGate {
         let raw = arguments;
         let arguments = arguments.unwrap_or(&Value::Null);
         // Cedar's @approval counts too; a call it cannot decide has no receipt.
-        let verdict = self.evaluate_policy(tool, raw, now).unwrap_or(PolicyVerdict::Allow);
+        let verdict = self.evaluate_policy(session, tool, raw, now).unwrap_or(PolicyVerdict::Allow);
         let needs_approval = self.approval_needed(rule, raw, &verdict).is_some();
-        let approval = if needs_approval { self.approve(rule, tool, arguments, now).ok() } else { None };
-        self.operation_key(rule, tool, raw, approval.as_ref()).map(Some)
+        let approval = if needs_approval { self.approve(session, rule, tool, arguments, now).ok() } else { None };
+        self.operation_key(session, rule, tool, raw, approval.as_ref()).map(Some)
     }
 
     /// The operation of a side-effecting call: the receipt's `operationId`,
@@ -881,6 +1068,7 @@ impl ToolGate {
     /// the task and the call.
     fn operation_key(
         &self,
+        session: &Session,
         rule: &ToolRule,
         tool: &str,
         raw: Option<&Value>,
@@ -890,39 +1078,43 @@ impl ToolGate {
             return Ok(OperationKey { operation_id: a.operation_id.clone(), fingerprint: a.fingerprint });
         }
         let release: ReleaseHash = self.release.parse().map_err(|_| Denial::OperationsUnavailable)?;
-        let fp = fingerprint(&release, tool, raw.unwrap_or(&Value::Null));
+        let fp = same_call(&release, tool, raw);
         if let Some(template) = &rule.idempotency_key {
-            let rendered = template.render(raw, self.task.as_ref())?;
+            let rendered = template.render(raw, session.task.as_ref())?;
             let key = self.operation_id_key.as_ref().ok_or(Denial::OperationsUnavailable)?;
             let operation_id = derive_idempotent_operation_id(key, &self.release_name, tool, &rendered);
             return Ok(OperationKey { operation_id, fingerprint: fp });
         }
-        let task_id = self.task_id().ok_or(Denial::TaskContextMissing { path: None })?;
+        let task_id = session.task_id().ok_or(Denial::TaskContextMissing { path: None })?;
         // Without an operations store there is no key (and `ready` refuses).
         let key = self.operation_id_key.as_ref().ok_or(Denial::OperationsUnavailable)?;
         Ok(OperationKey { operation_id: derive_operation_id(key, task_id, &fp), fingerprint: fp })
     }
 
-    /// The trusted task context's `taskId`.
+    /// The implicit session's `taskId`.
     pub fn task_id(&self) -> Option<&str> {
-        self.task.as_ref().and_then(|t| t.get("taskId")).and_then(Value::as_str)
+        self.implicit.task_id()
     }
 
     /// Find and verify the approval receipt for this exact call, within the
     /// tool's approval ttl.
-    fn approve(&self, rule: &ToolRule, tool: &str, arguments: &Value, now: &str) -> Result<ApprovedCall, Denial> {
+    fn approve(&self, session: &Session, rule: &ToolRule, tool: &str, arguments: &Value, now: &str) -> Result<ApprovedCall, Denial> {
         let Some(approvals) = &self.approvals else { return Err(Denial::ApprovalRequired) };
         let release: ReleaseHash = self.release.parse().map_err(|_| Denial::ApprovalInvalid)?;
         let fp = fingerprint(&release, tool, arguments);
+        // The implicit session's receipts are in the directory itself, each
+        // other task's in one of its own: a fingerprint names no task.
+        let task_id = session.task_id().unwrap_or_default();
+        let dir = if session.id.is_none() { approvals.dir.clone() } else { task_dir(&approvals.dir, None, task_id) };
         // A denial holds over any receipt.
         if let Some(now_unix) = parse_rfc3339(now).map(|t| t.timestamp()) {
             let hex = fp.hex();
-            if self.broker.as_ref().is_some_and(|b| b.is_denied(&hex, now_unix)) || denial_in_force(&approvals.dir, &hex, now_unix) {
+            if self.broker.as_ref().is_some_and(|b| b.is_denied(task_id, &hex, now_unix)) || denial_in_force(&dir, &hex, now_unix) {
                 return Err(Denial::ApprovalDenied);
             }
         }
         // The file name is hex: nothing from the call reaches the path.
-        let path = approvals.dir.join(format!("{}.approval.json", fp.hex()));
+        let path = dir.join(format!("{}.approval.json", fp.hex()));
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Denial::ApprovalRequired),
@@ -931,7 +1123,7 @@ impl ToolGate {
                 return Err(Denial::ApprovalInvalid);
             }
         };
-        let Some(task_id) = self.task_id() else {
+        let Some(task_id) = session.task_id() else {
             return Err(Denial::TaskContextMissing { path: None });
         };
         let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| Denial::ApprovalInvalid)?;
@@ -961,6 +1153,21 @@ impl ToolGate {
             }
         }
     }
+}
+
+/// The fingerprint by which a repeated call or a retry is recognised:
+/// absent or null arguments are `{}`, as they are to a tool. (An approval
+/// receipt is for the call's own fingerprint, which tells them apart.)
+fn same_call(release: &ReleaseHash, tool: &str, arguments: Option<&Value>) -> ToolCallFingerprint {
+    match arguments {
+        Some(a) if !a.is_null() => fingerprint(release, tool, a),
+        _ => fingerprint(release, tool, &Value::Object(Default::default())),
+    }
+}
+
+fn store_failed(e: SessionError) -> Denial {
+    tracing::error!(error = %e, "session store failed");
+    Denial::FailClosed
 }
 
 /// Seconds since the epoch of an RFC 3339 time; unreadable: `fail_closed`.

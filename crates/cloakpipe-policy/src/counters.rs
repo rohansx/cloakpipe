@@ -35,6 +35,37 @@ pub struct Window {
     pub last_24h: i64,
 }
 
+/// Create `path` readable by its owner only (unix), if it does not exist:
+/// the state database also holds sessions' task contexts. SQLite gives its
+/// `-wal` and `-shm` files the same mode.
+pub fn create_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if !path.as_os_str().is_empty() && path != Path::new(":memory:") {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Run `open` until the database is not busy, for up to [`BUSY`].
+pub fn retry_busy<T>(open: impl Fn() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, SystemIoFailure};
+    let deadline = std::time::Instant::now() + BUSY;
+    loop {
+        match open() {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(e.code, DatabaseBusy | DatabaseLocked | SystemIoFailure) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The counter store.
 pub struct Counters {
     conn: Connection,
@@ -53,18 +84,8 @@ impl Counters {
     /// can then fail as busy whatever the busy timeout, so that is retried
     /// (as the decision ledger does).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CounterError> {
-        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, SystemIoFailure};
-        let deadline = std::time::Instant::now() + BUSY;
-        loop {
-            match Self::open_once(path.as_ref()) {
-                Err(rusqlite::Error::SqliteFailure(e, _))
-                    if matches!(e.code, DatabaseBusy | DatabaseLocked | SystemIoFailure) && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                result => return Ok(result?),
-            }
-        }
+        create_private(path.as_ref()).map_err(|e| CounterError(format!("cannot create the database: {e}")))?;
+        Ok(retry_busy(|| Self::open_once(path.as_ref()))?)
     }
 
     fn open_once(path: &Path) -> rusqlite::Result<Self> {

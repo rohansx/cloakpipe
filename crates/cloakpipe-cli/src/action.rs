@@ -81,7 +81,7 @@ pub fn approve(a: ApproveArgs) -> i32 {
 /// legacy Agent Release must be certifiable, as before.
 fn call(manifest: &Path, tool: &str, arguments: &Path) -> Res<(Loaded, ToolCallFingerprint)> {
     let m = match kind(manifest)? {
-        ManifestKind::V1 => Loaded::V1(load_v1(manifest)?),
+        ManifestKind::V1 => Loaded::V1(Box::new(load_v1(manifest)?)),
         ManifestKind::Legacy => Loaded::Legacy(Box::new(load_valid(manifest)?)),
     };
     let src = read(arguments)?;

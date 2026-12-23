@@ -85,7 +85,34 @@ pub struct Manifest {
     pub version: String,
     pub policy: Option<Policy>,
     tools: BTreeMap<String, ToolRule>,
+    limits: Limits,
     digest: ReleaseHash,
+}
+
+/// How much one session may do: `loop:` and each tool's `max_calls`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Forwarded calls in all.
+    pub max_steps: Option<u64>,
+    pub max_repeats: Option<Repeats>,
+    /// Forwarded calls per tool.
+    pub max_calls: BTreeMap<String, u64>,
+}
+
+/// The same call (tool and arguments) at most `max` times in `window_secs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repeats {
+    pub max: u64,
+    pub window_secs: u64,
+}
+
+/// `loop.repeat_window` when the manifest does not say: 10 minutes.
+pub const DEFAULT_REPEAT_WINDOW_SECS: u64 = 600;
+
+impl Limits {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The policy file a manifest references.
@@ -110,6 +137,38 @@ struct RawManifest {
     policy: Option<String>,
     #[serde(default)]
     tools: Option<BTreeMap<String, RawTool>>,
+    #[serde(rename = "loop")]
+    limits: Option<RawLoop>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLoop {
+    max_steps: Option<u64>,
+    max_repeats: Option<u64>,
+    repeat_window: Option<String>,
+}
+
+/// A limit of 0 would refuse everything: say it by not declaring the tool.
+fn positive(what: &str, n: Option<u64>) -> Result<Option<u64>, String> {
+    if n == Some(0) {
+        return Err(format!("{what} must be at least 1"));
+    }
+    Ok(n)
+}
+
+impl RawLoop {
+    fn compile(self) -> Result<Limits, String> {
+        if self.max_steps.is_none() && self.max_repeats.is_none() {
+            return Err("loop needs max_steps or max_repeats".into());
+        }
+        let window = self.repeat_window.map(|w| parse_duration(&w).map_err(|e| format!("loop.repeat_window: {e}"))).transpose()?;
+        let max_repeats = match (positive("loop.max_repeats", self.max_repeats)?, window) {
+            (None, Some(_)) => return Err("loop.repeat_window needs max_repeats".into()),
+            (max, window) => max.map(|max| Repeats { max, window_secs: window.unwrap_or(DEFAULT_REPEAT_WINDOW_SECS) }),
+        };
+        Ok(Limits { max_steps: positive("loop.max_steps", self.max_steps)?, max_repeats, max_calls: BTreeMap::new() })
+    }
 }
 
 #[derive(Deserialize)]
@@ -121,6 +180,7 @@ struct RawTool {
     effect: Option<Effect>,
     idempotency_key: Option<String>,
     approval: Option<RawApproval>,
+    max_calls: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -323,17 +383,21 @@ impl Manifest {
             }
             None => None,
         };
+        let mut limits = parsed.limits.map(RawLoop::compile).transpose().map_err(invalid)?.unwrap_or_default();
         let mut tools = BTreeMap::new();
         for (name, tool) in parsed.tools.unwrap_or_default() {
             if name.is_empty() {
                 return Err(invalid("tools has an empty tool name".into()));
+            }
+            if let Some(max) = positive(&format!("{name}: max_calls"), tool.max_calls).map_err(invalid)? {
+                limits.max_calls.insert(name.clone(), max);
             }
             let rule = tool.compile(&name).map_err(invalid)?;
             tools.insert(name, rule);
         }
         let jcs = serde_json_canonicalizer::to_vec(&raw).expect("a parsed JSON value encodes");
         let digest = ReleaseHash(Sha256::digest(&jcs).into());
-        Ok(Manifest { release: parsed.release, version, policy, tools, digest })
+        Ok(Manifest { release: parsed.release, version, policy, tools, limits, digest })
     }
 
     /// Parse a manifest file; a `policy:` path is relative to its directory.
@@ -357,6 +421,11 @@ impl Manifest {
     /// The declared tools and their compiled rules.
     pub fn tools(&self) -> &BTreeMap<String, ToolRule> {
         &self.tools
+    }
+
+    /// What one session may do.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 
     /// The rules for `tool`; `None`: the tool is not declared.

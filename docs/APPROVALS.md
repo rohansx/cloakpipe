@@ -44,7 +44,7 @@ cloakpipe mcp-proxy --upstream "python3 mock_upstream.py" --manifest cloakpipe.m
 
 | Flag | Meaning |
 |---|---|
-| `--approvals-url URL` | The gate's base URL at the broker. Needs `--approvals`, at least one `--approver-key`, `--approvals-secret-file`, and a task context with a `taskId` (every receipt is signed for it). |
+| `--approvals-url URL` | The gate's base URL at the broker. Needs `--approvals`, at least one `--approver-key`, `--approvals-secret-file`, and a task context with a `taskId` (every receipt is signed for it) or [sessions](SESSIONS.md). |
 | `--approvals-secret-file FILE` | The HMAC secret both directions are signed with. The webhook secret file (`--webhook-secret-file`) may be reused. |
 | `--approvals-poll-interval DURATION` | How often finished requests are fetched: `5s` (default), `1m`, ... |
 
@@ -94,7 +94,7 @@ possible: the broker never sees the arguments it would have to fingerprint.
 | The broker reports | The gate |
 |---|---|
 | `approved` | verifies the receipt and writes `<fingerprint hex>.approval.json` atomically; the retry is forwarded |
-| `denied` | refuses that exact call as `approval_denied` until the denial's `not_after` (else the request's ttl): in memory, and as a marker `<fingerprint hex>.denied.json` it honours after a restart. No new request is filed meanwhile. Any other arguments are another call. |
+| `denied` | refuses that exact call as `approval_denied` until the denial's `not_after` (else the request's ttl): in memory, and as a marker `<fingerprint hex>.denied.json` it honours after a restart. No new request is filed meanwhile. Any other arguments are another call. With [sessions](SESSIONS.md#approvals), both files are in a directory per task and a denial holds for its task only. |
 | `expired` (nobody decided in time) | nothing is written; the call stays `approval_required`, and the next retry files a new request |
 
 `approval_expired` keeps its meaning: a receipt past its `notAfter`.
@@ -162,8 +162,10 @@ Requests that finished after `cursor`, in order, and the cursor to ask
 from next (opaque to the gate). Without `since`, the broker may return
 whatever it still holds; the gate skips what it already has. `not_after`
 on a denial is optional. `task_id` (optional) names the task the request
-was for: a gate skips the records of another task, which belong to
-another process sharing the gate URL.
+was for: a gate with a `--task-context` skips the records of another task,
+which belong to another process sharing the gate URL, and takes a record
+without it for its own. A gate with [sessions](SESSIONS.md) ignores a record
+without it, so there a broker must send it.
 
 **The receipt** (`envelope`) is a DSSE envelope made with
 [`cloakpipe-receipt`](../crates/cloakpipe-receipt)'s `sign_approval`, the

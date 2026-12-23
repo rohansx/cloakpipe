@@ -133,7 +133,9 @@ database:
 - rows older than 24 hours are pruned as calls are recorded.
 
 Counters are per gate (per state database). Two gates on two machines each
-count their own calls; there is no shared budget yet.
+count their own calls. They count a release's calls, whoever makes them; for
+a limit per session, see [SESSIONS.md](SESSIONS.md#limits). The database is
+created readable by its owner only: it also holds sessions' task contexts.
 
 ## Try it
 

@@ -26,6 +26,9 @@ claude mcp add --transport http support-tools http://127.0.0.1:8900/mcp
   the session. All sessions share the one upstream; each request is
   forwarded under a gate-unique id, so sessions never mix up replies, and
   a `notifications/cancelled` only cancels a request of its own session.
+- One gate can serve several tasks: with `--admin-listen`, `initialize` must
+  carry a session token in `CloakPipe-Session` and each agent's calls are
+  decided against its own task ([SESSIONS.md](SESSIONS.md)).
 - `GET /health` returns `{"status":"ok","release":...,"release_digest":...,"mode":...}`
   and needs no token. With the token (or when none is set) it also lists the
   manifest's `tools`.
@@ -111,6 +114,9 @@ POST /outcome
 - `/decide` and `/outcome` check the token and the `Origin` as `/mcp` does,
   and a non-loopback address draws the same warning. `/mcp` itself is not
   served.
+- With sessions ([SESSIONS.md](SESSIONS.md)), every `/decide` carries the
+  `CloakPipe-Session` header; without a live session's token it is answered
+  `deny` (`session_invalid`). `/outcome` needs no session.
 - `call` is a random number, good for one outcome. An unknown, refused,
   already settled or pre-restart call gets `404` and changes nothing. The
   token is shared, so whoever holds it and a call's number can report that
@@ -122,8 +128,8 @@ POST /outcome
 - A side-effecting call without an outcome stays in flight, and the same
   call is refused as `reconcile_before_retry`. There is no timeout. The
   operation becomes `unknown` on an `error` outcome, when the gate stops or
-  next starts, or when more than 10,000 calls await an outcome (the oldest
-  is given up). An operator then settles it with
+  next starts, or when more than 10,000 calls of its session (100,000 in
+  all) await an outcome: the oldest is given up. An operator then settles it with
   `cloakpipe operations reconcile`.
 - Bodies over 2 MB are refused with `413`; shorten a longer result before
   reporting it, or the operation stays in flight.

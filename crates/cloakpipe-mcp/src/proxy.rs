@@ -36,13 +36,14 @@
 
 use anyhow::{Context, Result};
 use cloakpipe_core::{detector::Detector, rehydrator::Rehydrator, replacer::Replacer, vault::Vault};
-use cloakpipe_ledger::decision::{Decision, DecisionDraft, DecisionEntry, Event, Mode, Outcome};
+use cloakpipe_ledger::decision::{Decision, DecisionDraft, DecisionEntry, Event, Mode, Outcome, SessionInfo};
 use cloakpipe_ledger::{
     record::Identity, store::LedgerStore, Action as HopAction, ActionKind, Detection, GateKey, Hop, MetadataValue, RecordBuilder,
 };
 use cloakpipe_release::action::fingerprint;
 use cloakpipe_release::ReleaseHash;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -55,8 +56,9 @@ use crate::events::{DecisionRecord, EventKind, EventSink, GateEvent};
 use crate::servers::{ServerTools, StdioServer, DISCOVERY_TIMEOUT, GATE_NAME, PROTOCOL_VERSION};
 use crate::tools_lock::ToolsLock;
 use crate::broker::RequestStatus;
-use crate::gate::{Denial, GateMode, OperationKey, ToolGate};
-use crate::operations::{Begin, OperationState, OperationStore, ReconcileError};
+use crate::gate::{Charge, Denial, GateMode, OperationKey, ToolGate};
+use crate::operations::{Begin, OperationState, OperationStore, Origin, ReconcileError};
+use crate::session::Session;
 
 /// The opt-in PII transform (`mcp-proxy --transform pii`): tool-call
 /// arguments are pseudonymized through `vault` before the tool sees them,
@@ -155,6 +157,9 @@ struct InFlight {
     tool: String,
     /// The call's raw fingerprint (recorded keyed only).
     fingerprint: [u8; 32],
+    /// Whose call it is: its outcome is recorded for that task, whenever
+    /// it arrives.
+    origin: Origin,
 }
 
 /// Side-effecting calls forwarded and not yet answered.
@@ -329,6 +334,8 @@ impl Interceptor {
                     operation_id: op.clone(),
                     tool: row.as_ref().map(|r| r.tool.clone()).unwrap_or_default(),
                     fingerprint: row.as_ref().map(|r| r.call_digest).unwrap_or_default(),
+                    // The task that started it, not this process's.
+                    origin: operations.as_ref().and_then(|s| s.lock().ok()).and_then(|s| s.origin(op).ok()).unwrap_or_default(),
                 };
                 let draft = base.outcome(&in_flight, Outcome::Unknown);
                 let entry = record_decision(&decisions, draft.clone(), Some(&in_flight.fingerprint))
@@ -375,7 +382,14 @@ impl Interceptor {
     /// no gate), answer it, or refuse it. With several servers, a forwarded
     /// message is then routed ([`Self::with_servers`]).
     pub fn on_agent_line(&self, line: &str) -> Vec<Action> {
-        let actions = self.decide_agent(line);
+        self.on_agent_line_in(None, line)
+    }
+
+    /// [`Self::on_agent_line`] from the agent of the explicit session
+    /// `session` (its id). An id that is not a live session's (`""`, say) is
+    /// refused as `session_invalid`.
+    pub fn on_agent_line_in(&self, session: Option<&str>, line: &str) -> Vec<Action> {
+        let actions = self.decide_agent(session, line);
         let mut out = Vec::with_capacity(actions.len());
         for action in actions {
             match action {
@@ -390,7 +404,42 @@ impl Interceptor {
         out
     }
 
-    fn decide_agent(&self, line: &str) -> Vec<Action> {
+    /// The session a transport's caller presented a token for (or no token):
+    /// `None` is the implicit session.
+    pub fn session_for(&self, token: Option<&str>) -> Result<Option<String>, Denial> {
+        let guard = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        let sessions = guard.as_ref().filter(|g| g.has_sessions());
+        match (sessions, token) {
+            (None, None) => Ok(None),
+            (Some(gate), Some(token)) => gate.resolve_session(token, chrono::Utc::now().timestamp()).map(Some),
+            _ => Err(Denial::SessionInvalid),
+        }
+    }
+
+    /// Refuse a message that is not decided as a `tools/call`, on the record.
+    fn refuse_message(&self, gate: &ToolGate, base: &EntryBase, who: &Origin, received: u64, id: Option<&Value>, denial: &Denial) -> Vec<Action> {
+        let code = denial.code();
+        let draft = DecisionDraft { decision: Decision::Deny, reason: code.clone(), ..base.call(who, None) };
+        let (code, entry) = match record_decision(&self.decisions, draft.clone(), None) {
+            Ok(entry) => (code, entry),
+            Err(_) => (FAIL_CLOSED.to_string(), None),
+        };
+        let event = emit(&self.events, base, EventKind::DecisionDeny, &code, &draft, entry.as_ref(), None);
+        report(&self.events, base, received, &draft, &code, entry.as_ref(), event.as_ref());
+        let Some(id) = id else { return Vec::new() };
+        let refusal = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": TOOL_REFUSED,
+                "message": format!("message refused by CloakPipe: {code}"),
+                "data": { "reason": code, "release": gate.release() },
+            },
+        });
+        vec![Action::ToAgent(refusal.to_string())]
+    }
+
+    fn decide_agent(&self, named: Option<&str>, line: &str) -> Vec<Action> {
         let received = unix_nanos();
         // One agent message at a time: request ids are only registered here,
         // and `coordinate` relies on no other agent message racing it.
@@ -401,11 +450,21 @@ impl Interceptor {
         let gate = guard.as_ref();
         let (decisions, operations, pending, pii, ledger) = (&self.decisions, &self.operations, &self.pending, &self.pii, &self.ledger);
         let (tenant, agent, release) = (self.tenant, self.agent, self.release);
+        // Whose message it is, as the session stands now.
+        let session = match gate {
+            Some(g) => g.session(named, chrono::Utc::now().timestamp()),
+            None => Ok(Cow::Owned(Session::default())),
+        };
+        let who = match &session {
+            Ok(s) => Origin { task_id: s.task_id().map(str::to_string), session: s.id().map(str::to_string) },
+            // An ended session is still named; an unknown one has no name.
+            Err(_) => Origin { task_id: None, session: named.or(gate.and_then(ToolGate::bound_session)).filter(|id| !id.is_empty()).map(str::to_string) },
+        };
         // With a gate, only a message the gate can read in full is
         // forwarded — as re-serialized here, never the raw line.
         if let (Some(gate), Some(base)) = (gate, &self.base) {
             if let Err((reason, code)) = screen(line) {
-                let draft = DecisionDraft { decision: Decision::Deny, reason: reason.to_string(), ..base.call(None) };
+                let draft = DecisionDraft { decision: Decision::Deny, reason: reason.to_string(), ..base.call(&who, None) };
                 let (reason, entry) = match record_decision(decisions, draft.clone(), None) {
                     Ok(entry) => (reason, entry),
                     Err(_) => (FAIL_CLOSED, None),
@@ -435,27 +494,16 @@ impl Interceptor {
                 if let (Some(gate), Some(base), Some(_), Some(request)) = (gate, &self.base, operations, &request_id) {
                     let in_use = pending.lock().map(|p| p.by_request.contains_key(request)).unwrap_or(true);
                     if in_use {
-                        let code = Denial::RequestIdInUse.code();
-                        let draft = DecisionDraft { decision: Decision::Deny, reason: code.clone(), ..base.call(None) };
-                        let (code, entry) = match record_decision(decisions, draft.clone(), None) {
-                            Ok(entry) => (code, entry),
-                            Err(_) => (FAIL_CLOSED.to_string(), None),
-                        };
-                        let event = emit(&self.events, base, EventKind::DecisionDeny, &code, &draft, entry.as_ref(), None);
-                        report(&self.events, base, received, &draft, &code, entry.as_ref(), event.as_ref());
-                        let refusal = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": msg.get("id"),
-                            "error": {
-                                "code": TOOL_REFUSED,
-                                "message": format!("message refused by CloakPipe: {code}"),
-                                "data": { "reason": code, "release": gate.release() },
-                            },
-                        });
-                        return vec![Action::ToAgent(refusal.to_string())];
+                        return self.refuse_message(gate, base, &who, received, msg.get("id"), &Denial::RequestIdInUse);
                     }
                 }
-                if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
+                let is_call = msg.get("method").and_then(Value::as_str) == Some("tools/call");
+                // Nothing is relayed for a session that is not live.
+                if let (Some(gate), Some(base), Err(denial), false) = (gate, &self.base, &session, is_call) {
+                    let id = msg.get("method").and(msg.get("id"));
+                    return self.refuse_message(gate, base, &who, received, id, denial);
+                }
+                if is_call {
                     // The raw call, before any gate verdict or PII transform.
                     if let Some(capture) = &self.capture {
                         let tool = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
@@ -475,21 +523,24 @@ impl Interceptor {
                         // The operation this call is, if it is side-effecting.
                         let mut operation = None;
                         let mut approval = None;
+                        let none = Session::default();
+                        let s = session.as_deref().unwrap_or(&none);
                         // A declared tool must also be one an upstream serves
                         // as pinned: a drifted or unserved one is refused in
                         // shadow mode too.
                         let upstream = if gate.declares(&tool) { self.catalog.refuse(&tool) } else { None };
-                        match upstream.map(Err).unwrap_or_else(|| gate.authorize(&tool, arguments, &now)) {
+                        let refused = session.as_ref().err().cloned().or(upstream);
+                        match refused.map(Err).unwrap_or_else(|| gate.authorize_in(s, &tool, arguments, &now)) {
                             Ok(auth) => {
                                 approval = auth.approval;
                                 operation = auth.operation;
                             }
                             Err(denial) => {
-                                let always = denial.is_upstream();
+                                let always = denial.is_upstream() || session.is_err();
                                 // Shadow mode forwards it: a side-effecting call is
                                 // still an operation (tracking is not a release rule).
                                 if gate.mode == GateMode::Shadow && !always {
-                                    match gate.operation(&tool, arguments, &now) {
+                                    match gate.operation_in(s, &tool, arguments, &now) {
                                         Ok(op) => operation = op,
                                         Err(d) => refusal = Some((d, true)),
                                     }
@@ -520,13 +571,30 @@ impl Interceptor {
                         if let Some(op) = operation.as_ref().filter(|_| forwarding) {
                             // Exactly-once bookkeeping is not a release rule:
                             // it holds in shadow mode too.
-                            match coordinate(operations, pending, pii, msg.get("id"), &tool, op) {
+                            match coordinate(operations, pending, pii, msg.get("id"), &tool, op, who.clone()) {
                                 Coordinated::Forward => started = msg.get("id").map(Value::to_string),
                                 Coordinated::Replay(result) => replay = Some((result, op.operation_id.clone())),
                                 Coordinated::Deny(d) => refusal = Some((d, true)),
                             }
                         }
-                        // Answered from the store or refused by it: not forwarded.
+                        // Charge the session for a call that is now sure to be
+                        // forwarded (a replay is not): in shadow mode, too,
+                        // where a limit reached is only a finding.
+                        let mut charged = None;
+                        if forwarding && replay.is_none() && !matches!(refusal, Some((_, true))) {
+                            let charge = gate.charge(s, &tool, arguments, &now).unwrap_or_else(|d| Charge { id: None, refusal: Some((d, true)) });
+                            charged = charge.id;
+                            match charge.refusal {
+                                Some((d, true)) => {
+                                    refusal = Some((d, true));
+                                    if let Some(request) = started.take() {
+                                        unstart(operations, pending, &request);
+                                    }
+                                }
+                                finding => refusal = refusal.or(finding),
+                            }
+                        }
+                        // Answered from the store or refused: not forwarded.
                         if replay.is_some() || matches!(refusal, Some((_, true))) {
                             if let Some(id) = counted.take() {
                                 gate.forget_forwarded(id);
@@ -535,7 +603,7 @@ impl Interceptor {
                         let enforced = refusal.as_ref().is_some_and(|(_, always)| *always || gate.mode == GateMode::Enforce);
                         // The entry: what the gate decided (in shadow mode,
                         // what enforce mode would have).
-                        let mut draft = base.call(recordable_tool(gate, &tool));
+                        let mut draft = base.call(&who, recordable_tool(gate, &tool));
                         if let Some((denial, _)) = &refusal {
                             draft.decision = match denial {
                                 Denial::ApprovalRequired => Decision::RequireApproval,
@@ -600,6 +668,9 @@ impl Interceptor {
                             if let Some(id) = counted.take() {
                                 gate.forget_forwarded(id);
                             }
+                            if let Some(id) = &charged {
+                                gate.uncharge(s, id);
+                            }
                             if let Some(request) = started {
                                 unstart(operations, pending, &request);
                             }
@@ -648,13 +719,13 @@ impl Interceptor {
                                 // the exact call a receipt must cover. Sent to
                                 // the agent only, never to the ledger.
                                 if denial == Denial::ApprovalRequired {
-                                    if let Some(req) = gate.approval_request(&tool, arguments) {
+                                    if let Some(req) = gate.approval_request_in(s, &tool, arguments) {
                                         data["approvers"] = serde_json::json!(req.approvers);
                                         data["fingerprint"] = Value::String(req.fingerprint);
                                     }
                                     // With a broker: file the request (queued, never
                                     // awaited) and tell the agent to retry later.
-                                    if let Some(status) = gate.request_approval(&tool, arguments, entry.map(|e| e.seq)) {
+                                    if let Some(status) = gate.request_approval_in(s, &tool, arguments, entry.map(|e| e.seq)) {
                                         data["approval_request"] = Value::String(status.as_str().into());
                                         data["hint"] = Value::String(match status {
                                             RequestStatus::Denied => APPROVAL_DENIED_HINT.into(),
@@ -1509,8 +1580,7 @@ where
     let sinks = ctx.events.clone();
     let interceptor = Arc::new(Interceptor::new(ctx)?);
 
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
+    let mut child = upstream_command(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit()) // upstream logs pass through to our stderr
@@ -1584,6 +1654,17 @@ where
     Ok(())
 }
 
+/// The variable a stdio gate takes its session token from.
+pub const SESSION_ENV: &str = "CLOAKPIPE_SESSION";
+
+/// An upstream server's process: it inherits the gate's environment, but
+/// not the session token.
+pub(crate) fn upstream_command(command: &[String]) -> Command {
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]).env_remove(SESSION_ENV);
+    cmd
+}
+
 /// How long a stopping proxy waits for its events to be delivered.
 pub const EVENT_FLUSH: Duration = Duration::from_secs(5);
 
@@ -1637,6 +1718,7 @@ fn coordinate(
     id: Option<&Value>,
     tool: &str,
     op: &OperationKey,
+    origin: Origin,
 ) -> Coordinated {
     let Some(store) = operations else { return Coordinated::Deny(Denial::OperationsUnavailable) };
     // Without a request id the reply could never settle the operation.
@@ -1660,14 +1742,14 @@ fn coordinate(
         }
     }
     let decision = match store.lock() {
-        Ok(mut s) => s.begin(&op.operation_id, tool, &op.fingerprint.0),
+        Ok(mut s) => s.begin_for(&op.operation_id, tool, &op.fingerprint.0, &origin),
         Err(_) => return Coordinated::Deny(Denial::OperationsUnavailable),
     };
     match decision {
         Ok(Begin::Forward) => {
             let registered = match pending.lock() {
                 Ok(mut p) if !p.closed => {
-                    let in_flight = InFlight { operation_id: op.operation_id.clone(), tool: tool.to_string(), fingerprint: op.fingerprint.0 };
+                    let in_flight = InFlight { operation_id: op.operation_id.clone(), tool: tool.to_string(), fingerprint: op.fingerprint.0, origin };
                     p.by_request.insert(request, in_flight);
                     true
                 }
@@ -1854,7 +1936,6 @@ struct EntryBase {
     /// The digest of the manifest's Cedar policy file, when it has one.
     policy_digest: Option<String>,
     mode: Mode,
-    task_id: Option<String>,
     /// The tools lock digest, when the gate runs with one.
     tools_lock: Option<String>,
 }
@@ -1870,19 +1951,19 @@ impl EntryBase {
             release_name: gate.release_name().to_string(),
             policy_digest: gate.policy_digest(),
             mode,
-            task_id: gate.task_id().map(str::to_string),
             tools_lock: None,
         }
     }
 
-    /// A tool call entry (`allow`, `ok`, not forwarded until set).
-    fn call(&self, tool: Option<String>) -> DecisionDraft {
+    /// A tool call entry of `who`'s (`allow`, `ok`, not forwarded until set).
+    fn call(&self, who: &Origin, tool: Option<String>) -> DecisionDraft {
         DecisionDraft {
             release: Some(self.release.clone()),
             tool,
             policy_digest: self.policy_digest.clone(),
             mode: Some(self.mode),
-            task_id: self.task_id.clone(),
+            task_id: who.task_id.clone(),
+            session: session_info(who),
             tools_lock: self.tools_lock.clone(),
             ..DecisionDraft::call()
         }
@@ -1895,7 +1976,8 @@ impl EntryBase {
             tool: Some(op.tool.clone()).filter(|t| !t.is_empty()),
             policy_digest: self.policy_digest.clone(),
             mode: Some(self.mode),
-            task_id: self.task_id.clone(),
+            task_id: op.origin.task_id.clone(),
+            session: session_info(&op.origin),
             operation_id: Some(op.operation_id.clone()),
             outcome: Some(outcome),
             forwarded: true,
@@ -1903,6 +1985,10 @@ impl EntryBase {
             ..DecisionDraft::outcome()
         }
     }
+}
+
+fn session_info(who: &Origin) -> Option<SessionInfo> {
+    who.session.clone().map(|id| SessionInfo { id, ..SessionInfo::default() })
 }
 
 /// The event reason of a retry answered from the operations store.

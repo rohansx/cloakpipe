@@ -88,6 +88,31 @@ pub enum Event {
     Replay,
     Outcome,
     Reconcile,
+    /// The admin API opened a session, changed its task context, closed it.
+    #[serde(rename = "session.open")]
+    SessionOpen,
+    #[serde(rename = "session.update")]
+    SessionUpdate,
+    #[serde(rename = "session.close")]
+    SessionClose,
+}
+
+/// The session an entry is about: its `id`, and on a `session.*` event what
+/// it was opened with. Never a token or a task context value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// Keyed hash of the task context (`hmac-sha256:<hex>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
 /// An entry before it is chained and signed
@@ -115,6 +140,8 @@ pub struct DecisionDraft {
     /// The digest of the tools lock the gate checked upstream tool
     /// definitions against (`mcp-proxy --tools-lock`), if any.
     pub tools_lock: Option<String>,
+    /// The session, when the call was not the implicit one's.
+    pub session: Option<SessionInfo>,
 }
 
 impl DecisionDraft {
@@ -137,6 +164,7 @@ impl DecisionDraft {
             outcome: None,
             forwarded: false,
             tools_lock: None,
+            session: None,
         }
     }
 
@@ -148,6 +176,11 @@ impl DecisionDraft {
     /// A settled side effect (set `outcome`).
     pub fn outcome() -> Self {
         Self::new(Event::Outcome, "ok")
+    }
+
+    /// A `session.*` event (set `session`).
+    pub fn session(event: Event, reason: &str) -> Self {
+        Self::new(event, reason)
     }
 
     /// An operator's reconciliation (set `outcome`).
@@ -181,6 +214,10 @@ pub struct DecisionEntry {
     /// exactly as entries written before this member existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_lock: Option<String>,
+    /// Only for a session opened through the admin API: an entry without one
+    /// hashes as before, too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionInfo>,
     pub signer: String,
     pub prev_hash: String,
     pub entry_hash: String,
@@ -213,6 +250,7 @@ impl DecisionEntry {
             outcome: draft.outcome,
             forwarded: draft.forwarded,
             tools_lock: draft.tools_lock,
+            session: draft.session,
             signer,
             prev_hash: prev_hash.to_string(),
             entry_hash: String::new(),

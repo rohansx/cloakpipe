@@ -141,6 +141,13 @@ fn gate(a: &HookArgs) -> Res<(ToolGate, Option<File>)> {
             a.manifest.display()
         )));
     }
+    // Likewise limits: a hook process ends with its call.
+    if !manifest.limits().is_empty() {
+        return Err(usage(format_args!(
+            "{}: loop and max_calls limit a session, which the hook has not got; remove them for hook manifests (Cedar counters work)",
+            a.manifest.display()
+        )));
+    }
     let mode = if a.mode == "shadow" { GateMode::Shadow } else { GateMode::Enforce };
     let mut gate = ToolGate::from_manifest(mode, &manifest);
     let mut held = None;

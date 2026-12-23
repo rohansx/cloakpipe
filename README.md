@@ -179,6 +179,7 @@ everything and records what enforce mode would have decided.
 | To | See |
 |---|---|
 | Serve agents over HTTP, or front an HTTP MCP server | [docs/HTTP.md](docs/HTTP.md) |
+| Serve several tasks from one gate, with budgets and a loop breaker | [docs/SESSIONS.md](docs/SESSIONS.md) |
 | Put several servers behind one gate and pin their tools | [docs/ACTION_BOUNDARY.md](docs/ACTION_BOUNDARY.md#several-servers-and-tool-pinning) |
 | Approve from Slack or a dashboard through a broker | [docs/APPROVALS.md](docs/APPROVALS.md) |
 | Get refusals as webhooks, Slack messages or OpenTelemetry spans | [docs/EVENTS.md](docs/EVENTS.md) |
@@ -279,6 +280,7 @@ this repository:
 | What local coding agents already did | [docs/AUDIT.md](docs/AUDIT.md) |
 | Attack proof against a live agent | [docs/PROVE.md](docs/PROVE.md) |
 | MCP over HTTP | [docs/HTTP.md](docs/HTTP.md) |
+| Sessions, budgets and the loop breaker | [docs/SESSIONS.md](docs/SESSIONS.md) |
 | Approval brokers | [docs/APPROVALS.md](docs/APPROVALS.md) |
 | Events, webhooks and OpenTelemetry | [docs/EVENTS.md](docs/EVENTS.md) |
 | Anchoring, verification and keys | [docs/ANCHORING.md](docs/ANCHORING.md), [docs/KEYS.md](docs/KEYS.md) |
