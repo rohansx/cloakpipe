@@ -19,7 +19,9 @@
 //! masked) has it NULL and counts as masked when it holds a result
 //! ([`OperationStore::masked_results`]). A one-row table
 //! `operation_id_key(id, key)` holds the database's random key for derived
-//! operation ids ([`OperationStore::operation_id_key`]).
+//! operation ids ([`OperationStore::operation_id_key`]), and
+//! `operation_origin(operation_id, task_id, session)` whose call each
+//! operation was ([`OperationStore::origin`]).
 //!
 //! States: `in_flight` (forwarded, no reply yet), `done` (replied with a
 //! result; replayed on a retry, never re-executed), `failed` (an error
@@ -114,6 +116,15 @@ pub enum Begin {
     /// The operation is `in_flight` or `unknown`: an operator must
     /// reconcile it before the call may run again.
     ReconcileBeforeRetry(OperationState),
+}
+
+/// Whose call an operation was: recorded when it starts, so that what a lost
+/// process left is recorded for its own task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Origin {
+    pub task_id: Option<String>,
+    /// The session id; `None` for the implicit session.
+    pub session: Option<String>,
 }
 
 /// A storage failure (unreadable database, unrecognised state).
@@ -251,6 +262,11 @@ impl OperationStore {
             CREATE TABLE IF NOT EXISTS operation_id_key (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 key BLOB NOT NULL CHECK (length(key) = 32)
+            );
+            CREATE TABLE IF NOT EXISTS operation_origin (
+                operation_id TEXT PRIMARY KEY,
+                task_id TEXT,
+                session TEXT
             );",
         )?;
         // A database an earlier version made has no `result_masked`: add it,
@@ -345,6 +361,11 @@ impl OperationStore {
     /// Decide what to do with a call, and record a forwarded one as
     /// `in_flight`, in one `BEGIN IMMEDIATE` transaction.
     pub fn begin(&mut self, operation_id: &str, tool: &str, call_digest: &[u8; 32]) -> Result<Begin, OperationsError> {
+        self.begin_for(operation_id, tool, call_digest, &Origin::default())
+    }
+
+    /// [`Self::begin`] for a call of `origin`'s, kept for [`Self::origin`].
+    pub fn begin_for(&mut self, operation_id: &str, tool: &str, call_digest: &[u8; 32], origin: &Origin) -> Result<Begin, OperationsError> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx
             .query_row(&format!("SELECT {COLUMNS} FROM operations WHERE operation_id = ?1"), params![operation_id], row)
@@ -373,8 +394,26 @@ impl OperationStore {
                 }
             },
         };
+        if decision == Begin::Forward {
+            tx.execute(
+                "INSERT OR REPLACE INTO operation_origin (operation_id, task_id, session) VALUES (?1, ?2, ?3)",
+                params![operation_id, origin.task_id, origin.session],
+            )?;
+        }
         tx.commit()?;
         Ok(decision)
+    }
+
+    /// Whose call last started the operation (nobody's, for one an earlier
+    /// version started).
+    pub fn origin(&self, operation_id: &str) -> Result<Origin, OperationsError> {
+        let found = self
+            .conn
+            .query_row("SELECT task_id, session FROM operation_origin WHERE operation_id = ?1", params![operation_id], |r| {
+                Ok(Origin { task_id: r.get(0)?, session: r.get(1)? })
+            })
+            .optional()?;
+        Ok(found.unwrap_or_default())
     }
 
     /// Settle an `in_flight` operation as `done` (with its result, raw as

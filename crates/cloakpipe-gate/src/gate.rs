@@ -89,8 +89,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::broker::{denial_in_force, ApprovalBroker, BrokerRequest, RequestStatus};
+use crate::broker::{denial_in_force, task_dir, ApprovalBroker, BrokerRequest, RequestStatus};
 use crate::operations::OperationStore;
+use crate::session::Session;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateMode {
@@ -402,8 +403,9 @@ pub struct ToolGate {
     contracts_loaded: bool,
     /// Tool name -> its rules (from the v1 manifest or a bound contract).
     rules: BTreeMap<String, ToolRule>,
-    /// The trusted task context (never from MCP messages).
-    task: Option<Value>,
+    /// The implicit session: the task context the gate was started with
+    /// (never from MCP messages).
+    implicit: Session,
     /// Approval receipts; `None`: every approval-gated call is refused.
     approvals: Option<Approvals>,
     /// Where approval requests are filed, if anywhere.
@@ -449,7 +451,7 @@ impl ToolGate {
             contracts_loaded: contract_refs.is_empty(),
             contract_refs,
             rules: BTreeMap::new(),
-            task: None,
+            implicit: Session::default(),
             approvals: None,
             broker: None,
             operations: None,
@@ -476,7 +478,7 @@ impl ToolGate {
             contract_refs: BTreeSet::new(),
             contracts_loaded: true,
             rules: manifest.tools().clone(),
-            task: None,
+            implicit: Session::default(),
             approvals: None,
             broker: None,
             operations: None,
@@ -491,7 +493,7 @@ impl ToolGate {
         if task.as_ref().is_some_and(|t| !t.is_object()) {
             return Err(GateConfigError::TaskContextNotObject);
         }
-        self.task = task;
+        self.implicit = Session { id: None, task };
         Ok(self)
     }
 
@@ -545,7 +547,7 @@ impl ToolGate {
     }
 
     /// Evaluate the Cedar policy for a call that passed its contract.
-    fn evaluate_policy(&self, tool: &str, arguments: Option<&Value>, now: &str) -> Result<PolicyVerdict, Denial> {
+    fn evaluate_policy(&self, session: &Session, tool: &str, arguments: Option<&Value>, now: &str) -> Result<PolicyVerdict, Denial> {
         let Some(policy) = &self.policy else {
             return if self.policy_source.is_some() { Err(Denial::FailClosed) } else { Ok(PolicyVerdict::Allow) };
         };
@@ -564,7 +566,7 @@ impl ToolGate {
             tool,
             fingerprint: &fp,
             args: arguments,
-            task: self.task.as_ref(),
+            task: session.task.as_ref(),
             counters: &counters,
             now_unix,
         };
@@ -637,7 +639,7 @@ impl ToolGate {
             return Err(GateConfigError::NotSupplied { policy_ref: missing.clone() });
         }
         self.rules = by_tool;
-        self.task = task;
+        self.implicit = Session { id: None, task };
         self.contracts_loaded = true;
         Ok(self)
     }
@@ -683,14 +685,20 @@ impl ToolGate {
     /// `approval.show` values. `None` without a broker or when the call
     /// needs no approval.
     pub fn request_approval(&self, tool: &str, arguments: Option<&Value>, ledger_seq: Option<u64>) -> Option<RequestStatus> {
+        self.request_approval_in(&self.implicit, tool, arguments, ledger_seq)
+    }
+
+    /// [`Self::request_approval`] for a call of `session`'s.
+    pub fn request_approval_in(&self, session: &Session, tool: &str, arguments: Option<&Value>, ledger_seq: Option<u64>) -> Option<RequestStatus> {
         let broker = self.broker.as_ref()?;
-        let req = self.approval_request(tool, arguments)?;
+        let req = self.approval_request_in(session, tool, arguments)?;
         let rule = self.rules.get(tool)?;
         let release: ReleaseHash = self.release.parse().ok()?;
         let approval = rule.approval.as_ref();
         Some(broker.submit(BrokerRequest {
             fingerprint: fingerprint(&release, tool, arguments.unwrap_or(&Value::Null)),
             tool: tool.to_string(),
+            task_id: session.task_id()?.to_string(),
             approvers: req.approvers,
             ttl_secs: approval.and_then(|a| a.ttl_secs),
             shown: approval.map(|a| a.shown(arguments)).unwrap_or_default(),
@@ -781,9 +789,14 @@ impl ToolGate {
     /// The routes are the manifest's `approvers`, then the `@approval`
     /// values of the Cedar permits that hold now.
     pub fn approval_request(&self, tool: &str, arguments: Option<&Value>) -> Option<ApprovalRequest> {
+        self.approval_request_in(&self.implicit, tool, arguments)
+    }
+
+    /// [`Self::approval_request`] for a call of `session`'s.
+    pub fn approval_request_in(&self, session: &Session, tool: &str, arguments: Option<&Value>) -> Option<ApprovalRequest> {
         let rule = self.rules.get(tool).filter(|_| self.tools.contains(tool))?;
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let verdict = self.evaluate_policy(tool, arguments, &now).ok()?;
+        let verdict = self.evaluate_policy(session, tool, arguments, &now).ok()?;
         let approvers = self.approval_needed(rule, arguments, &verdict)?;
         let release: ReleaseHash = self.release.parse().ok()?;
         let fp = fingerprint(&release, tool, arguments.unwrap_or(&Value::Null));
@@ -804,6 +817,12 @@ impl ToolGate {
     /// [`Self::check`], also returning what the call was allowed on (its
     /// approval receipt, when the contract requires one).
     pub fn authorize(&self, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Authorization, Denial> {
+        self.authorize_in(&self.implicit, tool, arguments, now)
+    }
+
+    /// [`Self::authorize`] for a call of `session`'s: decided against its
+    /// task context, and on its own approvals only.
+    pub fn authorize_in(&self, session: &Session, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Authorization, Denial> {
         if !self.tools.contains(tool) {
             return Err(Denial::UndeclaredTool);
         }
@@ -816,13 +835,13 @@ impl ToolGate {
         }
         let Some(rule) = self.rules.get(tool) else { return Ok(Authorization::default()) };
         // Contract, then Cedar, then approval: the first refusal wins.
-        rule.check(arguments, self.task.as_ref())?;
-        let verdict = self.evaluate_policy(tool, arguments, now)?;
+        rule.check(arguments, session.task.as_ref())?;
+        let verdict = self.evaluate_policy(session, tool, arguments, now)?;
         let needs_approval = self.approval_needed(rule, arguments, &verdict).is_some();
         let raw = arguments;
         let arguments = arguments.unwrap_or(&Value::Null);
-        let approval = if needs_approval { Some(self.approve(rule, tool, arguments, now)?) } else { None };
-        let operation = if rule.side_effect { Some(self.operation_key(rule, tool, raw, approval.as_ref())?) } else { None };
+        let approval = if needs_approval { Some(self.approve(session, rule, tool, arguments, now)?) } else { None };
+        let operation = if rule.side_effect { Some(self.operation_key(session, rule, tool, raw, approval.as_ref())?) } else { None };
         Ok(Authorization { approval, operation })
     }
 
@@ -863,6 +882,11 @@ impl ToolGate {
     /// receipt's `operationId` when a receipt for this call verifies, else the
     /// derived id.
     pub fn operation(&self, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Option<OperationKey>, Denial> {
+        self.operation_in(&self.implicit, tool, arguments, now)
+    }
+
+    /// [`Self::operation`] for a call of `session`'s.
+    pub fn operation_in(&self, session: &Session, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Option<OperationKey>, Denial> {
         let Some(rule) = self.rules.get(tool) else { return Ok(None) };
         if !rule.side_effect {
             return Ok(None);
@@ -870,10 +894,10 @@ impl ToolGate {
         let raw = arguments;
         let arguments = arguments.unwrap_or(&Value::Null);
         // Cedar's @approval counts too; a call it cannot decide has no receipt.
-        let verdict = self.evaluate_policy(tool, raw, now).unwrap_or(PolicyVerdict::Allow);
+        let verdict = self.evaluate_policy(session, tool, raw, now).unwrap_or(PolicyVerdict::Allow);
         let needs_approval = self.approval_needed(rule, raw, &verdict).is_some();
-        let approval = if needs_approval { self.approve(rule, tool, arguments, now).ok() } else { None };
-        self.operation_key(rule, tool, raw, approval.as_ref()).map(Some)
+        let approval = if needs_approval { self.approve(session, rule, tool, arguments, now).ok() } else { None };
+        self.operation_key(session, rule, tool, raw, approval.as_ref()).map(Some)
     }
 
     /// The operation of a side-effecting call: the receipt's `operationId`,
@@ -881,6 +905,7 @@ impl ToolGate {
     /// the task and the call.
     fn operation_key(
         &self,
+        session: &Session,
         rule: &ToolRule,
         tool: &str,
         raw: Option<&Value>,
@@ -892,37 +917,41 @@ impl ToolGate {
         let release: ReleaseHash = self.release.parse().map_err(|_| Denial::OperationsUnavailable)?;
         let fp = fingerprint(&release, tool, raw.unwrap_or(&Value::Null));
         if let Some(template) = &rule.idempotency_key {
-            let rendered = template.render(raw, self.task.as_ref())?;
+            let rendered = template.render(raw, session.task.as_ref())?;
             let key = self.operation_id_key.as_ref().ok_or(Denial::OperationsUnavailable)?;
             let operation_id = derive_idempotent_operation_id(key, &self.release_name, tool, &rendered);
             return Ok(OperationKey { operation_id, fingerprint: fp });
         }
-        let task_id = self.task_id().ok_or(Denial::TaskContextMissing { path: None })?;
+        let task_id = session.task_id().ok_or(Denial::TaskContextMissing { path: None })?;
         // Without an operations store there is no key (and `ready` refuses).
         let key = self.operation_id_key.as_ref().ok_or(Denial::OperationsUnavailable)?;
         Ok(OperationKey { operation_id: derive_operation_id(key, task_id, &fp), fingerprint: fp })
     }
 
-    /// The trusted task context's `taskId`.
+    /// The implicit session's `taskId`.
     pub fn task_id(&self) -> Option<&str> {
-        self.task.as_ref().and_then(|t| t.get("taskId")).and_then(Value::as_str)
+        self.implicit.task_id()
     }
 
     /// Find and verify the approval receipt for this exact call, within the
     /// tool's approval ttl.
-    fn approve(&self, rule: &ToolRule, tool: &str, arguments: &Value, now: &str) -> Result<ApprovedCall, Denial> {
+    fn approve(&self, session: &Session, rule: &ToolRule, tool: &str, arguments: &Value, now: &str) -> Result<ApprovedCall, Denial> {
         let Some(approvals) = &self.approvals else { return Err(Denial::ApprovalRequired) };
         let release: ReleaseHash = self.release.parse().map_err(|_| Denial::ApprovalInvalid)?;
         let fp = fingerprint(&release, tool, arguments);
+        // The implicit session's receipts are in the directory itself, each
+        // other task's in one of its own: a fingerprint names no task.
+        let task_id = session.task_id().unwrap_or_default();
+        let dir = if session.id.is_none() { approvals.dir.clone() } else { task_dir(&approvals.dir, None, task_id) };
         // A denial holds over any receipt.
         if let Some(now_unix) = parse_rfc3339(now).map(|t| t.timestamp()) {
             let hex = fp.hex();
-            if self.broker.as_ref().is_some_and(|b| b.is_denied(&hex, now_unix)) || denial_in_force(&approvals.dir, &hex, now_unix) {
+            if self.broker.as_ref().is_some_and(|b| b.is_denied(task_id, &hex, now_unix)) || denial_in_force(&dir, &hex, now_unix) {
                 return Err(Denial::ApprovalDenied);
             }
         }
         // The file name is hex: nothing from the call reaches the path.
-        let path = approvals.dir.join(format!("{}.approval.json", fp.hex()));
+        let path = dir.join(format!("{}.approval.json", fp.hex()));
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Denial::ApprovalRequired),
@@ -931,7 +960,7 @@ impl ToolGate {
                 return Err(Denial::ApprovalInvalid);
             }
         };
-        let Some(task_id) = self.task_id() else {
+        let Some(task_id) = session.task_id() else {
             return Err(Denial::TaskContextMissing { path: None });
         };
         let envelope: Envelope = serde_json::from_slice(&bytes).map_err(|_| Denial::ApprovalInvalid)?;

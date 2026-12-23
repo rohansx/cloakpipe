@@ -6,6 +6,7 @@
 //! - [`broker`]: files approval requests with an approval broker and fetches
 //!   receipts, off the decision path.
 //! - [`operations`]: the durable state of side-effecting calls.
+//! - [`session`]: the task a call is decided against.
 //! - [`events`]: what a decision tells the outside world, and its sinks.
 //!
 //! The transports are in `cloakpipe-mcp`, whose interceptor calls the gate,
@@ -16,6 +17,8 @@ pub mod broker;
 pub mod events;
 pub mod gate;
 pub mod operations;
+pub mod session;
 
 pub use cloakpipe_policy::Counters;
 pub use gate::{ApprovalRequest, ApprovedCall, Authorization, Denial, GateConfigError, GateMode, OperationKey, ToolGate};
+pub use session::Session;

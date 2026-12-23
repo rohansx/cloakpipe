@@ -56,7 +56,7 @@ use crate::servers::{ServerTools, StdioServer, DISCOVERY_TIMEOUT, GATE_NAME, PRO
 use crate::tools_lock::ToolsLock;
 use crate::broker::RequestStatus;
 use crate::gate::{Denial, GateMode, OperationKey, ToolGate};
-use crate::operations::{Begin, OperationState, OperationStore, ReconcileError};
+use crate::operations::{Begin, Origin, OperationState, OperationStore, ReconcileError};
 
 /// The opt-in PII transform (`mcp-proxy --transform pii`): tool-call
 /// arguments are pseudonymized through `vault` before the tool sees them,
@@ -155,6 +155,9 @@ struct InFlight {
     tool: String,
     /// The call's raw fingerprint (recorded keyed only).
     fingerprint: [u8; 32],
+    /// Whose call it is: its outcome is recorded for that task, whenever
+    /// it arrives.
+    origin: Origin,
 }
 
 /// Side-effecting calls forwarded and not yet answered.
@@ -329,6 +332,8 @@ impl Interceptor {
                     operation_id: op.clone(),
                     tool: row.as_ref().map(|r| r.tool.clone()).unwrap_or_default(),
                     fingerprint: row.as_ref().map(|r| r.call_digest).unwrap_or_default(),
+                    // The task that started it, not this process's.
+                    origin: operations.as_ref().and_then(|s| s.lock().ok()).and_then(|s| s.origin(op).ok()).unwrap_or_default(),
                 };
                 let draft = base.outcome(&in_flight, Outcome::Unknown);
                 let entry = record_decision(&decisions, draft.clone(), Some(&in_flight.fingerprint))
@@ -520,7 +525,7 @@ impl Interceptor {
                         if let Some(op) = operation.as_ref().filter(|_| forwarding) {
                             // Exactly-once bookkeeping is not a release rule:
                             // it holds in shadow mode too.
-                            match coordinate(operations, pending, pii, msg.get("id"), &tool, op) {
+                            match coordinate(operations, pending, pii, msg.get("id"), &tool, op, Origin { task_id: base.task_id.clone(), session: None }) {
                                 Coordinated::Forward => started = msg.get("id").map(Value::to_string),
                                 Coordinated::Replay(result) => replay = Some((result, op.operation_id.clone())),
                                 Coordinated::Deny(d) => refusal = Some((d, true)),
@@ -1637,6 +1642,7 @@ fn coordinate(
     id: Option<&Value>,
     tool: &str,
     op: &OperationKey,
+    origin: Origin,
 ) -> Coordinated {
     let Some(store) = operations else { return Coordinated::Deny(Denial::OperationsUnavailable) };
     // Without a request id the reply could never settle the operation.
@@ -1660,14 +1666,14 @@ fn coordinate(
         }
     }
     let decision = match store.lock() {
-        Ok(mut s) => s.begin(&op.operation_id, tool, &op.fingerprint.0),
+        Ok(mut s) => s.begin_for(&op.operation_id, tool, &op.fingerprint.0, &origin),
         Err(_) => return Coordinated::Deny(Denial::OperationsUnavailable),
     };
     match decision {
         Ok(Begin::Forward) => {
             let registered = match pending.lock() {
                 Ok(mut p) if !p.closed => {
-                    let in_flight = InFlight { operation_id: op.operation_id.clone(), tool: tool.to_string(), fingerprint: op.fingerprint.0 };
+                    let in_flight = InFlight { operation_id: op.operation_id.clone(), tool: tool.to_string(), fingerprint: op.fingerprint.0, origin };
                     p.by_request.insert(request, in_flight);
                     true
                 }
@@ -1895,7 +1901,7 @@ impl EntryBase {
             tool: Some(op.tool.clone()).filter(|t| !t.is_empty()),
             policy_digest: self.policy_digest.clone(),
             mode: Some(self.mode),
-            task_id: self.task_id.clone(),
+            task_id: op.origin.task_id.clone(),
             operation_id: Some(op.operation_id.clone()),
             outcome: Some(outcome),
             forwarded: true,

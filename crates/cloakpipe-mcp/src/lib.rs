@@ -16,7 +16,7 @@ pub mod proxy;
 pub mod servers;
 pub mod tools_lock;
 // The decision logic, at the paths it had before it was a crate of its own.
-pub use cloakpipe_gate::{broker, events, gate, operations};
+pub use cloakpipe_gate::{broker, events, gate, operations, session};
 pub use events::{
     DecisionRecord, EventKind, EventSink, GateEvent, JsonlSink, NoopSink, OtelConfig, OtelSink, WebhookConfig, WebhookFormat, WebhookSink,
     EVENT_SCHEMA,
