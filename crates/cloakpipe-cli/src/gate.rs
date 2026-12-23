@@ -40,8 +40,16 @@ pub struct McpProxyArgs {
     /// Upstream MCP server command + args, e.g.
     /// --upstream "npx -y @modelcontextprotocol/server-filesystem /data"
     /// (the server named `default`)
-    #[arg(long, required_unless_present_any = ["upstream_url", "servers"], conflicts_with = "upstream_url")]
+    #[arg(long, required_unless_present_any = ["upstream_url", "servers", "decide"], conflicts_with = "upstream_url")]
     pub upstream: Option<String>,
+    /// Decide an agent framework's own tool calls instead of proxying an
+    /// MCP server (with --listen): POST /decide {"tool", "arguments"} answers
+    /// allow, deny, approve or replay, and POST /outcome {"call", "result"}
+    /// records what the tool returned. The framework runs the tool itself,
+    /// so tools cannot be pinned (--tools-lock) or arguments masked
+    /// (--transform). Needs --manifest, or --capture to only record calls.
+    #[arg(long, requires = "listen", conflicts_with_all = ["upstream", "upstream_url", "upstream_headers", "servers", "tools_lock", "transform"])]
+    pub decide: bool,
     /// Another upstream MCP server, as NAME=COMMAND (repeatable): the gate
     /// starts each, merges their tools/list and routes each tools/call to the
     /// server that serves the tool. A tool name two servers share refuses to
@@ -73,8 +81,8 @@ pub struct McpProxyArgs {
     /// Bind a non-loopback address only with --listen-token-file.
     #[arg(long, value_name = "ADDR")]
     pub listen: Option<String>,
-    /// File holding a bearer token every /mcp request must carry
-    /// (Authorization: Bearer <token>).
+    /// File holding a bearer token every /mcp (or /decide and /outcome)
+    /// request must carry (Authorization: Bearer <token>).
     #[arg(long = "listen-token-file", value_name = "FILE", requires = "listen")]
     pub listen_token_file: Option<PathBuf>,
     /// Manifest the agent runs under (cloakpipe.manifest.yaml; a legacy
@@ -251,6 +259,9 @@ pub(crate) fn gate_from_args(a: &McpProxyArgs) -> Res<Option<cloakpipe_mcp::Tool
     let Some(manifest_path) = &a.manifest else {
         if a.any_gate_flag() {
             return Err(usage("release gate flags need --manifest (the release they are about)"));
+        }
+        if a.decide && a.capture.is_none() {
+            return Err(usage("--decide needs --manifest: without a contract it would allow every call"));
         }
         return Ok(None);
     };

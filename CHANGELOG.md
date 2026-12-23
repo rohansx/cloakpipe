@@ -11,6 +11,14 @@ may contain breaking changes; these are marked **Breaking**.
 
 ### Added
 
+- `mcp-proxy --listen ADDR --decide`: decisions for an agent framework that
+  runs its own tools, with no MCP server behind the gate. `POST /decide`
+  answers allow, deny, approve or replay on the same path as a `tools/call`;
+  `POST /outcome` reports what the tool returned. The gate cannot make an
+  in-process caller ask, and tools cannot be pinned in this mode
+  ([docs/HTTP.md](docs/HTTP.md#decisions-for-a-frameworks-own-tools)).
+- `GET /health` reports the mode and, to a caller with the listen token (or
+  when none is set), the declared tools.
 - Releases attach static Linux binaries (`x86_64` and `aarch64`, musl) with
   SHA-256 sums. They run in any sandbox image, for
   `prove --sandbox docker|e2b --cloakpipe-bin`.

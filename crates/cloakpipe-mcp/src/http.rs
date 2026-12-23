@@ -12,7 +12,8 @@
 //!   `DELETE /mcp` ends a session. `GET /mcp` is `405`: there is no
 //!   server-to-client stream, so upstream notifications and requests that
 //!   answer no agent request (progress, logging, `list_changed`) are dropped.
-//! - `GET /health` reports the release name and digest (no token needed).
+//! - `GET /health` reports the release name, digest and mode (no token
+//!   needed) and, to a caller `/mcp` would admit, the declared tools.
 //! - An `Origin` header must be a loopback origin or the listener's own
 //!   (against DNS rebinding). With a listen token, every `/mcp` request
 //!   needs `Authorization: Bearer <token>`.
@@ -38,10 +39,10 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
@@ -50,7 +51,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::proxy::{flush_events, write_line, Action, Interceptor, ProxyContext, Upstream, UpstreamTransport, EVENT_FLUSH, UPSTREAM_UNAVAILABLE};
+use crate::proxy::{flush_events, write_line, Action, Interceptor, ProxyContext, Upstream, UpstreamTransport, DEFAULT_SERVER, EVENT_FLUSH, UPSTREAM_UNAVAILABLE};
 use crate::servers::{StdioServer, DISCOVERY_TIMEOUT};
 use crate::tools_lock::ToolsLock;
 
@@ -473,9 +474,73 @@ impl StdioLink {
     }
 }
 
+// ── upstream side: the agent framework's own tools (`--decide`) ─────────
+
+/// The most calls that wait for their outcome at once.
+const MAX_AWAITING: usize = 10_000;
+
+/// The upstream behind `POST /decide`: there is no MCP server. A
+/// `tools/call` the gate forwards is held until `POST /outcome` reports
+/// what the framework's tool returned, which becomes the upstream's reply
+/// (so the ledger records the outcome, and a side-effecting call left
+/// without one is `unknown` at shutdown). At [`MAX_AWAITING`] calls the
+/// oldest is given up as never answered, so a framework that reports no
+/// outcomes cannot grow this without bound.
+pub(crate) struct DeferredLink {
+    /// The ids of the calls awaiting their outcome, oldest first.
+    // ponytail: linear search, at most MAX_AWAITING ids; an ordered map if the cap grows.
+    pending: Mutex<VecDeque<u64>>,
+    deliver: Deliver,
+}
+
+impl DeferredLink {
+    fn new(deliver: Deliver) -> Self {
+        Self { pending: Mutex::new(VecDeque::new()), deliver }
+    }
+
+    /// Hold a forwarded call (`/decide` sends nothing but `tools/call`s).
+    fn send(&self, message: String) {
+        let Some(n) = serde_json::from_str::<Value>(&message).ok().and_then(|m| m.get("id").and_then(Value::as_u64)) else {
+            return;
+        };
+        let oldest = {
+            let Ok(mut p) = self.pending.lock() else { return };
+            p.push_back(n);
+            if p.len() > MAX_AWAITING { p.front().copied() } else { None }
+        };
+        if let Some(oldest) = oldest {
+            self.settle(oldest, Err("no outcome was reported and too many calls await one".into()));
+        }
+    }
+
+    /// Whether call `n` was forwarded and awaits its outcome.
+    fn holds(&self, n: u64) -> bool {
+        self.pending.lock().map(|p| p.contains(&n)).unwrap_or(false)
+    }
+
+    /// The outcome of call `n`: `Ok(result)` is the tool's MCP result
+    /// (`content`, `isError`), `Err(error)` means the tool never answered
+    /// (a timeout, a crash): the call fails closed, `unknown` if it has
+    /// side effects. `false` when `n` is not awaiting an outcome.
+    fn settle(&self, n: u64, outcome: Result<Value, String>) -> bool {
+        let held = self.pending.lock().ok().and_then(|mut p| p.iter().position(|&x| x == n).and_then(|i| p.remove(i)));
+        if held.is_none() {
+            return false;
+        }
+        let incoming = match outcome {
+            Ok(result) => Incoming::Message(serde_json::json!({ "jsonrpc": "2.0", "id": n, "result": result }).to_string()),
+            // Which request failed is all the interceptor reads.
+            Err(error) => Incoming::Failed { message: serde_json::json!({ "jsonrpc": "2.0", "id": n, "method": "tools/call" }).to_string(), error },
+        };
+        (self.deliver)(incoming);
+        true
+    }
+}
+
 enum Link {
     Stdio(StdioLink),
     Http(Mutex<Option<HttpClient>>),
+    Deferred(Arc<DeferredLink>),
 }
 
 impl Link {
@@ -492,6 +557,7 @@ impl Link {
                 Some(Some(client)) => client.send(message),
                 _ => tracing::warn!("upstream client stopped; message dropped"),
             },
+            Link::Deferred(link) => link.send(message),
         }
     }
 
@@ -503,6 +569,9 @@ impl Link {
                     client.close();
                 }
             }
+            // Calls still awaiting an outcome are left in flight: `finish`
+            // records them `unknown`.
+            Link::Deferred(_) => {}
         }
     }
 }
@@ -513,7 +582,8 @@ impl Link {
 #[derive(Debug, Clone)]
 pub struct ListenConfig {
     pub addr: SocketAddr,
-    /// When set, every `/mcp` request needs `Authorization: Bearer <token>`.
+    /// When set, every `/mcp`, `/decide` and `/outcome` request needs
+    /// `Authorization: Bearer <token>`.
     pub token: Option<String>,
 }
 
@@ -602,6 +672,8 @@ struct Hub {
     sessions: Mutex<HashSet<String>>,
     token: Option<String>,
     health: Value,
+    /// `--decide`: the framework's own tools, behind `/decide` and `/outcome`.
+    deferred: Option<Arc<DeferredLink>>,
 }
 
 /// Serve MCP over HTTP at `config.addr` in front of `upstream` until
@@ -628,19 +700,52 @@ where
     serve_with(config, Upstreams::Routed(upstreams, lock), ctx, shutdown).await
 }
 
+/// [`serve`] with no MCP server behind the gate (`mcp-proxy --listen …
+/// --decide`): the agent framework asks the gate about its own tools.
+///
+/// - `POST /decide` takes `{"tool": …, "arguments": {…}}` and answers
+///   `{"decision": "allow", "call": N}` (run it, then report), `{"decision":
+///   "deny", "reason": …, "message": …, "data": {…}}` (the gate's refusal, as
+///   the agent would see it), `{"decision": "approve", …}` (a refusal whose
+///   reason is `approval_required`: hold the call for a human) or
+///   `{"decision": "replay", "result": …}` (a side-effecting call already
+///   done, answered from the operations store).
+/// - `POST /outcome` takes `{"call": N, "result": …}` (`result` is the
+///   tool's output: a string, or an MCP result with `content`; `is_error`
+///   marks a failure) or `{"call": N, "error": "…"}` (the tool never
+///   answered) and records it.
+///
+/// Both check the listen token and the origin as `/mcp` does (which is not
+/// served). `N` is random, so only who got the decision can report its
+/// outcome, and one from before a restart settles nothing. Every decision
+/// goes to the ledger exactly as over MCP. There are no tool definitions to
+/// pin (no tools lock), and nothing here can make the framework ask.
+pub async fn serve_decide<F>(config: ListenConfig, ctx: ProxyContext, shutdown: F) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_with(config, Upstreams::Deferred, ctx, shutdown).await
+}
+
 enum Upstreams {
     One(Upstream),
     Routed(Vec<Upstream>, Option<ToolsLock>),
+    Deferred,
 }
 
 async fn serve_with<F>(config: ListenConfig, upstreams: Upstreams, ctx: ProxyContext, shutdown: F) -> Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let mode = ctx.gate.as_ref().map(|g| match g.mode {
+        crate::GateMode::Enforce => "enforce",
+        crate::GateMode::Shadow => "shadow",
+    });
     let health = match &ctx.gate {
-        Some(gate) => serde_json::json!({ "status": "ok", "release": gate.release_name(), "release_digest": gate.release() }),
-        None => serde_json::json!({ "status": "ok", "release": Value::Null, "release_digest": Value::Null }),
+        Some(gate) => serde_json::json!({ "status": "ok", "release": gate.release_name(), "release_digest": gate.release(), "mode": mode, "tools": gate.declared_tools() }),
+        None => serde_json::json!({ "status": "ok", "release": Value::Null, "release_digest": Value::Null, "mode": mode }),
     };
+    let mut deferred = None;
     let listener = tokio::net::TcpListener::bind(config.addr).await.with_context(|| format!("--listen {}: cannot bind", config.addr))?;
     let local = listener.local_addr()?;
     let upstream_gone = Arc::new(tokio::sync::Notify::new());
@@ -711,6 +816,17 @@ where
             let _ = dispatch.links.set(links);
             dispatch
         }
+        Upstreams::Deferred => {
+            let dispatch = Arc::new(Dispatch { interceptor: Interceptor::new(ctx)?, waiters: Mutex::new(HashMap::new()), links: Default::default() });
+            let deliver: Deliver = {
+                let dispatch = dispatch.clone();
+                Arc::new(move |incoming| dispatch.deliver(DEFAULT_SERVER, incoming))
+            };
+            let link = Arc::new(DeferredLink::new(deliver));
+            deferred = Some(link.clone());
+            let _ = dispatch.links.set(HashMap::from([(DEFAULT_SERVER.to_string(), Link::Deferred(link))]));
+            dispatch
+        }
     };
     for link in dispatch.links.get().into_iter().flat_map(HashMap::values) {
         link.begin();
@@ -721,18 +837,22 @@ where
         sessions: Mutex::new(HashSet::new()),
         token: config.token,
         health,
+        deferred,
     });
 
     if !local.ip().is_loopback() {
         let token = if hub.token.is_some() { "" } else { " and no --listen-token-file is set: anyone who can reach it can use the gate's tools" };
         eprintln!("warning: --listen {local} is not a loopback address{token}");
     }
-    eprintln!("cloakpipe: MCP over HTTP listening on http://{local}/mcp");
-
-    let app = Router::new()
-        .route("/mcp", get(get_mcp).post(post_mcp).delete(delete_mcp))
-        .route("/health", get(get_health))
-        .with_state(hub.clone());
+    let app = Router::new().route("/health", get(get_health));
+    let app = if hub.deferred.is_some() {
+        eprintln!("cloakpipe: decisions served on http://{local}/decide (outcomes on /outcome)");
+        app.route("/decide", post(post_decide)).route("/outcome", post(post_outcome))
+    } else {
+        eprintln!("cloakpipe: MCP over HTTP listening on http://{local}/mcp");
+        app.route("/mcp", get(get_mcp).post(post_mcp).delete(delete_mcp))
+    };
+    let app = app.with_state(hub.clone());
     let gone = upstream_gone.clone();
     let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = {
@@ -778,7 +898,8 @@ fn json_response(body: String, session: Option<&str>) -> Response {
 }
 
 impl Hub {
-    /// The token and the origin, checked on every `/mcp` request.
+    /// The token and the origin, checked on every `/mcp`, `/decide` and
+    /// `/outcome` request.
     fn admit(&self, headers: &HeaderMap) -> Result<(), Box<Response>> {
         if let Some(token) = &self.token {
             let given = headers
@@ -832,8 +953,15 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
     headers.get(header::HOST).and_then(|h| h.to_str().ok()).is_some_and(|h| h.eq_ignore_ascii_case(authority))
 }
 
-async fn get_health(State(hub): State<Arc<Hub>>) -> Response {
-    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], hub.health.to_string()).into_response()
+async fn get_health(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
+    let mut health = hub.health.clone();
+    if hub.admit(&headers).is_err() {
+        // Listing the tools takes the token here as it does on `/mcp`.
+        if let Some(h) = health.as_object_mut() {
+            h.remove("tools");
+        }
+    }
+    plain_json(StatusCode::OK, health)
 }
 
 async fn get_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
@@ -967,6 +1095,185 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
     json_response(reply, issued.as_deref())
 }
 
+// ── agent side: `/decide` and `/outcome` (`--decide`) ───────────────────
+
+fn plain_json(status: StatusCode, body: Value) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+fn bad_request(message: &str) -> Response {
+    plain_json(
+        StatusCode::BAD_REQUEST,
+        serde_json::json!({ "error": message }),
+    )
+}
+
+/// `POST /decide`: one tool call the framework is about to run, decided by
+/// the gate as a `tools/call` would be (see [`serve_decide`]).
+async fn post_decide(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(resp) = hub.admit(&headers) {
+        return *resp;
+    }
+    let Some(deferred) = hub.deferred.clone() else {
+        return plain_json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "not serving decisions (start with --decide)" }),
+        );
+    };
+    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+        return bad_request("the body must be a JSON object");
+    };
+    let Some(tool) = req
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    else {
+        return bad_request("\"tool\" (the tool's name) is required");
+    };
+    let arguments = match req.get("arguments") {
+        None | Some(Value::Null) => Value::Object(Default::default()),
+        Some(args) if args.is_object() => args.clone(),
+        Some(_) => return bad_request("\"arguments\" must be a JSON object"),
+    };
+    // Random, not counted: a call id is what lets its holder report the
+    // outcome. 53 bits, so it is exact in any JSON reader.
+    let n = rand::random::<u64>() >> 11;
+    let mode = hub.health.get("mode").cloned();
+    let call = serde_json::json!({ "jsonrpc": "2.0", "id": n, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
+    let line = call.to_string();
+    // Decided and held in one step, which a caller that hangs up cannot split.
+    let decided = tokio::task::spawn_blocking(move || {
+        let mut direct = None;
+        for action in hub.dispatch.interceptor.on_agent_line(&line) {
+            match action {
+                Action::ToAgent(reply) => direct = direct.or(Some(reply)),
+                Action::ToUpstream { server, message } => hub.dispatch.send(&server, message),
+            }
+        }
+        direct
+    })
+    .await;
+    let Ok(direct) = decided else {
+        return plain_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "decision": "deny", "reason": "fail_closed", "message": "Internal error" }),
+        );
+    };
+    if deferred.holds(n) {
+        return plain_json(
+            StatusCode::OK,
+            serde_json::json!({ "decision": "allow", "call": n, "mode": mode }),
+        );
+    }
+    let Some(reply) = direct.and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
+        return plain_json(
+            StatusCode::OK,
+            serde_json::json!({ "decision": "deny", "reason": "fail_closed", "message": "the gate gave no answer" }),
+        );
+    };
+    if let Some(result) = reply.get("result") {
+        return plain_json(
+            StatusCode::OK,
+            serde_json::json!({ "decision": "replay", "result": result, "mode": mode }),
+        );
+    }
+    let error = reply.get("error").cloned().unwrap_or_default();
+    let reason = error
+        .pointer("/data/reason")
+        .and_then(Value::as_str)
+        .unwrap_or("fail_closed")
+        .to_string();
+    let decision = if reason == "approval_required" {
+        "approve"
+    } else {
+        "deny"
+    };
+    plain_json(
+        StatusCode::OK,
+        serde_json::json!({
+            "decision": decision,
+            "reason": reason,
+            "message": error.get("message"),
+            "code": error.get("code"),
+            "data": error.get("data"),
+            "mode": mode,
+        }),
+    )
+}
+
+/// `POST /outcome`: what a call allowed by `/decide` returned.
+async fn post_outcome(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(resp) = hub.admit(&headers) {
+        return *resp;
+    }
+    let Some(deferred) = hub.deferred.clone() else {
+        return plain_json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "not serving decisions (start with --decide)" }),
+        );
+    };
+    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+        return bad_request("the body must be a JSON object");
+    };
+    let Some(n) = req.get("call").and_then(Value::as_u64) else {
+        return bad_request("\"call\" (the id /decide answered with) is required");
+    };
+    let outcome = match (req.get("error"), req.get("result")) {
+        (Some(Value::String(error)), _) => Err(error.clone()),
+        (Some(_), _) => return bad_request("\"error\" must be a string"),
+        (None, None) => return bad_request("\"result\" or \"error\" is required"),
+        (None, Some(result)) => {
+            let is_error = match req.get("is_error") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return bad_request("\"is_error\" must be a boolean"),
+            };
+            let result = match result {
+                // An MCP result already.
+                r if r.get("content").is_some_and(Value::is_array) => {
+                    let mut r = r.clone();
+                    if is_error {
+                        r["isError"] = Value::Bool(true);
+                    }
+                    r
+                }
+                Value::String(text) => {
+                    serde_json::json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
+                }
+                Value::Null => {
+                    serde_json::json!({ "content": [], "isError": is_error })
+                }
+                other => {
+                    serde_json::json!({ "content": [{ "type": "text", "text": other.to_string() }], "isError": is_error })
+                }
+            };
+            Ok(result)
+        }
+    };
+    let settled = {
+        let deferred = deferred.clone();
+        tokio::task::spawn_blocking(move || deferred.settle(n, outcome))
+            .await
+            .unwrap_or(false)
+    };
+    if settled {
+        plain_json(
+            StatusCode::OK,
+            serde_json::json!({ "recorded": true, "call": n }),
+        )
+    } else {
+        plain_json(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "recorded": false, "call": n, "error": "no such call awaits an outcome" }),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,6 +1283,27 @@ mod tests {
         let mut p = SseParser::default();
         assert!(p.feed(b"event: message\r\ndata: {\"a\"").is_empty());
         assert_eq!(p.feed(b":1}\r\n\r\n: comment\n\ndata: x\ndata: y\n\n"), ["{\"a\":1}", "x\ny"]);
+    }
+
+    #[test]
+    fn calls_never_settled_are_given_up_oldest_first() {
+        let failed = Arc::new(Mutex::new(Vec::new()));
+        let sink = failed.clone();
+        let link = DeferredLink::new(Arc::new(move |incoming| {
+            if let Incoming::Failed { message, .. } = incoming {
+                sink.lock().unwrap().push(message);
+            }
+        }));
+        let max = MAX_AWAITING as u64;
+        for n in 0..max + 2 {
+            link.send(serde_json::json!({ "id": n, "method": "tools/call" }).to_string());
+        }
+        assert_eq!(link.pending.lock().unwrap().len(), MAX_AWAITING);
+        let failed = failed.lock().unwrap();
+        assert_eq!(failed.len(), 2);
+        assert_eq!(serde_json::from_str::<Value>(&failed[0]).unwrap()["id"], 0);
+        assert!(!link.holds(1) && link.holds(2) && link.holds(max + 1));
+        assert!(!link.settle(0, Ok(Value::Null)), "a late outcome settles nothing");
     }
 
     #[test]

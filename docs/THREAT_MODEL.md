@@ -170,12 +170,17 @@ HTTP, `--upstream-url` fronts an HTTP MCP server. Only traffic sent through
 the gate is gated: an agent that can reach the MCP server directly goes
 around it, so put the server where only the gate can reach it. The
 listener checks `Origin` (against DNS rebinding) and, with
-`--listen-token-file`, a bearer token on every `/mcp` request; without a
+`--listen-token-file`, a bearer token on every `/mcp`, `/decide` and
+`/outcome` request; without a
 token, anyone who can reach the listener can use the gate's tools, so a
 non-loopback bind without one draws a warning (and the Docker entrypoint
 refuses it). The token is a shared secret, not a per-agent identity, and
 TLS is left to a reverse proxy in front. Tools called through an LLM
-provider's native tool calling without MCP are not gated (planned).
+provider's native tool calling without MCP are gated only if the framework
+asks first (`--decide`, [HTTP.md](HTTP.md#decisions-for-a-frameworks-own-tools)).
+There the gate is advice the calling process must follow: code in that
+process can skip the check or report a false outcome, and tools cannot be
+pinned.
 
 ## Reporting
 
