@@ -233,10 +233,18 @@ certification) around an in-toto Statement:
 When the manifest asks for [several approvers](MANIFEST.md#several-approvers),
 each runs `cloakpipe approve` with their own key. The receipts go to
 `approvals/<fingerprint hex>.<16 hex of the key id>.approval.json`, one per
-approver, and must name the same operation: `approve` takes the operation id
-from a valid receipt already in `--out`. Approvers who do not share that
-directory agree on one and pass it with `--operation-id`. A key the
-manifest's `from` does not list is refused.
+approver, and must name the same operation: `approve` joins the latest round
+of receipts in `--out` while it is open. Once `count` approvers have signed
+it (the call may have run), or one of its receipts has expired, the next
+approval starts a new round, which needs `count` approvals of its own.
+Approvers who do not share that directory agree on an id and pass it with
+`--operation-id`. A key the manifest's `from` does not list is refused.
+
+`approve` sees only the receipts in `--out`. It cannot tell whether a call
+ran, nor see a receipt that was deleted or is on another machine, so it may
+join a round one of whose receipts is gone. `--operation-id` is taken as
+given: never reuse the id of an earlier round, because its unexpired
+receipts count again.
 
 ### Running the gate with approvals
 

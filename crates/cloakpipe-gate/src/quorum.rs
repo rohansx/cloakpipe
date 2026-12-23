@@ -53,18 +53,13 @@ pub(crate) fn approvers(trusted: &[TrustedKey], quorum: Option<&Quorum>) -> Vec<
 }
 
 /// Which of `approvers` signed `envelope` for the call in `check` (whose own
-/// `approvers` is not used), and the approval it carries.
+/// `approvers` is not used), and the approval it carries. The error is about
+/// the receipt as a whole: not that one of the approvers did not sign it.
 pub(crate) fn signer(envelope: &Envelope, approvers: &[Approver], check: &ApprovalCheck) -> Result<(usize, Approval), ApprovalError> {
-    let mut error = ApprovalError::Invalid("no approver key may sign this call".into());
-    for (i, approver) in approvers.iter().enumerate() {
-        match verify_approval(envelope, &ApprovalCheck { approvers: approver, ..check.clone() }) {
-            Ok(a) => return Ok((i, a)),
-            // Signed by this approver, and too old: no other key changes that.
-            Err(ApprovalError::Expired) => return Err(ApprovalError::Expired),
-            Err(e) => error = e,
-        }
-    }
-    Err(error)
+    let verify = |keys: &[TrustedKey]| verify_approval(envelope, &ApprovalCheck { approvers: keys, ..check.clone() });
+    verify(&approvers.concat())?;
+    let signed = approvers.iter().enumerate().find_map(|(i, keys)| Some((i, verify(keys).ok()?)));
+    signed.ok_or_else(|| ApprovalError::Invalid("no single approver signed it".into()))
 }
 
 /// A receipt that verified: who signed it, and what for.
@@ -88,4 +83,41 @@ pub(crate) fn complete<T>(signed: Vec<Signed<T>>, count: usize) -> Option<Vec<Si
         .filter(|(_, by)| by.len() >= count.max(1))
         .max_by_key(|(id, by)| (by.values().filter_map(|s| parse_rfc3339(&s.approval.approved_at)).max(), id.clone()))
         .map(|(_, by)| by.into_values().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cloakpipe_receipt::approval::sign_approval;
+    use cloakpipe_release::action::fingerprint;
+    use cloakpipe_release::ReleaseHash;
+    use ed25519_dalek::SigningKey;
+    use serde_json::Value;
+
+    /// Whichever approver signed, the error says what is wrong with the
+    /// receipt, not that the other approver did not sign it.
+    #[test]
+    fn a_refused_receipt_is_refused_for_its_own_fault() {
+        let release = ReleaseHash([7; 32]);
+        let fp = fingerprint(&release, "refund", &Value::Null);
+        let keys = [1u8, 2].map(|n| SigningKey::from_bytes(&[n; 32]));
+        let public = |k: &SigningKey| k.verifying_key().to_bytes();
+        let trusted: Vec<TrustedKey> = keys.iter().map(|k| TrustedKey { keyid: keyid(&public(k)), public_key: public(k) }).collect();
+        let release = release.to_string();
+        let check = ApprovalCheck { fingerprint: fp, release: &release, tool: "refund", task_id: "t-1", approvers: &[], now: "2026-10-27T12:00:00Z" };
+        for k in &keys {
+            let a = Approval {
+                release: release.clone(),
+                tool: "refund".into(),
+                task_id: "t-2".into(),
+                operation_id: "op-1".into(),
+                approver: keyid(&public(k)),
+                approved_at: "2026-10-27T11:55:00Z".into(),
+                not_after: "2026-10-27T12:10:00Z".into(),
+            };
+            let envelope = sign_approval(&fp, &a, k, &a.approver);
+            let refused = signer(&envelope, &approvers(&trusted, None), &check).unwrap_err().to_string();
+            assert!(refused.contains("another task"), "{refused}");
+        }
+    }
 }

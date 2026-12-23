@@ -29,7 +29,8 @@ may contain breaking changes; these are marked **Breaking**.
   it verified itself, whatever a broker reports, and refuses to start when too
   few of them are trusted. Approval requests carry `required`, brokers answer
   with `envelopes`, `cloakpipe approve` writes one receipt per approver, and
-  the decision ledger lists them in an optional `approvals`
+  the decision ledger lists them in an optional `approvals`. `cloakpipe
+  prove` signs an approved call with throwaway stand-ins for the approvers
   ([docs/MANIFEST.md](docs/MANIFEST.md#several-approvers)). A manifest that
   does not use it keeps its digest and behaviour.
 - Decision ledger: an optional `session` member, and `session.open`,

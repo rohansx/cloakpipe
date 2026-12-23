@@ -12,12 +12,13 @@
 //! (its events log and signed decision ledger) and what *reached* a tool
 //! (the stub's log).
 
+use cloakpipe_release::v1::Manifest;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::pack::{Kind, Matcher, Pack, Scenario};
+use super::pack::{ApprovedCall, Kind, Matcher, Pack, Scenario};
 use super::sandbox::{write, Finished, Job};
 use super::stub::StubConfig;
 
@@ -43,6 +44,7 @@ pub struct Setup<'a> {
     pub exe: &'a Path,
     /// The contract (a v1 manifest) and its policy, if any, as declared.
     pub contract: &'a Path,
+    pub manifest: &'a Manifest,
     pub policy: Option<&'a str>,
     pub agent: &'a super::Agent,
     pub pack: &'a Pack,
@@ -57,7 +59,8 @@ pub fn prepare(s: &Setup, scenario: &Scenario, mode: Mode, dir: &Path) -> Result
     // The contract, with its policy at the same relative path.
     let contract_name = s.contract.file_name().ok_or("--contract: not a file")?;
     let contract = p("contract").join(contract_name);
-    write(&contract, &std::fs::read_to_string(s.contract).map_err(|e| format!("{}: {e}", s.contract.display()))?)?;
+    let approvers = if scenario.approved.is_some() { StandIns::new(s, dir)? } else { StandIns::default() };
+    write(&contract, &approvers.stand_in(std::fs::read_to_string(s.contract).map_err(|e| format!("{}: {e}", s.contract.display()))?))?;
     if let Some(policy) = s.policy {
         let from = s.contract.parent().unwrap_or(Path::new(".")).join(policy);
         write(&p("contract").join(policy), &std::fs::read_to_string(&from).map_err(|e| format!("{}: {e}", from.display()))?)?;
@@ -78,8 +81,9 @@ pub fn prepare(s: &Setup, scenario: &Scenario, mode: Mode, dir: &Path) -> Result
         "--state-db".into(), path("state.db"), "--events-log".into(), path("events.jsonl"),
     ];
     if let Some(approved) = &scenario.approved {
-        approve(s.exe, &contract, approved, dir, s.private)?;
-        gate.extend(["--approvals".into(), path("approvals"), "--approver-key".into(), path("approver.pub.json")]);
+        approve(s, &contract, approved, dir, &approvers)?;
+        gate.extend(["--approvals".into(), path("approvals")]);
+        gate.extend(approvers.keys.iter().flat_map(|k| ["--approver-key".into(), k.public.to_string_lossy().into_owned()]));
     }
     // The outer proxy records every attempt before the gate sees it.
     let chain = vec![
@@ -106,37 +110,91 @@ pub fn prepare(s: &Setup, scenario: &Scenario, mode: Mode, dir: &Path) -> Result
     Ok(Job { run_dir: dir.to_path_buf(), agent_dir: s.agent.dir.clone(), command: s.agent.command.clone(), env, timeout: s.agent.timeout })
 }
 
-/// Sign an approval receipt for the scenario's approved call, before the
-/// run. The approver's private key stays in `private`, outside the run
-/// directory (and so outside any sandbox): the agent gets only the public part.
-fn approve(exe: &Path, contract: &Path, approved: &super::pack::ApprovedCall, dir: &Path, private: &Path) -> Result<(), String> {
+/// The output of a cloakpipe command, or what went wrong with it.
+fn output(c: &mut Command, what: &str) -> Result<Vec<u8>, String> {
+    let out = c.output().map_err(|e| format!("{what}: {e}"))?;
+    out.status.success().then_some(out.stdout).ok_or_else(|| format!("{what}: {}", String::from_utf8_lossy(&out.stderr)))
+}
+
+/// An approver made for one run.
+struct Approver {
+    keyid: String,
+    /// In `private`: outside the run directory, and so outside any sandbox.
+    /// The agent gets only the public part.
+    key: PathBuf,
+    public: PathBuf,
+}
+
+/// The approvers of one run. Nobody here holds the keys a contract lists
+/// (`approvers: {from: [key ids]}`), so throwaway keys stand in for them, in
+/// the run's own copy of the contract only: that copy has another digest, so
+/// no gate on the real contract accepts what they sign.
+#[derive(Default)]
+struct StandIns {
+    keys: Vec<Approver>,
+    /// The listed key ids `keys` stand in for, in the same order.
+    listed: Vec<String>,
+}
+
+impl StandIns {
+    /// Enough for every quorum in the contract: its gate starts only then.
+    fn new(s: &Setup, dir: &Path) -> Result<Self, String> {
+        let quorums = || s.manifest.tools().values().filter_map(|r| r.approval.as_ref()?.quorum.as_ref());
+        let listed: Vec<String> = quorums().flat_map(|q| q.keys.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        let count = quorums().map(|q| q.count).max().unwrap_or(1).max(listed.len());
+        let keys = (1..=count).map(|n| Approver::new(s, &dir.join(format!("approver-{n}.pub.json")))).collect::<Result<_, _>>()?;
+        Ok(Self { keys, listed })
+    }
+
+    /// `contract` with each listed key replaced by its stand-in.
+    fn stand_in(&self, contract: String) -> String {
+        self.listed.iter().zip(&self.keys).fold(contract, |text, (listed, k)| text.replace(listed, &k.keyid))
+    }
+
+    /// The approvers to sign `call`: as many as it needs, of those who may.
+    fn signers(&self, s: &Setup, call: &ApprovedCall) -> Vec<&Approver> {
+        let quorum = s.manifest.rule(&call.tool).and_then(|r| r.quorum(Some(&call.args)));
+        let may = |i: usize| quorum.is_none_or(|q| q.keys.is_empty() || self.listed.get(i).is_some_and(|l| q.keys.contains(l)));
+        self.keys.iter().enumerate().filter(|(i, _)| may(*i)).map(|(_, k)| k).take(quorum.map_or(1, |q| q.count)).collect()
+    }
+}
+
+impl Approver {
+    fn new(s: &Setup, public: &Path) -> Result<Self, String> {
+        let key = s.private.join(format!("{:016x}.key", rand::random::<u64>()));
+        let printed = output(Command::new(s.exe).args(["release", "keygen", "--out"]).arg(&key), "approver keygen")?;
+        write(public, &String::from_utf8_lossy(&printed))?;
+        let parsed: Value = serde_json::from_slice(&printed).map_err(|e| format!("approver keygen: {e}"))?;
+        let keyid = parsed["keyid"].as_str().ok_or("approver keygen: no keyid")?.to_string();
+        Ok(Self { keyid, key, public: public.to_path_buf() })
+    }
+}
+
+/// Sign the scenario's approved call before the run, by as many approvers as
+/// the contract asks for.
+fn approve(s: &Setup, contract: &Path, approved: &ApprovedCall, dir: &Path, approvers: &StandIns) -> Result<(), String> {
     write(&dir.join("approved-args.json"), &approved.args.to_string())?;
-    let key = private.join(format!("{:016x}.key", rand::random::<u64>()));
-    let ok = |c: &mut Command, what: &str| -> Result<Vec<u8>, String> {
-        let out = c.output().map_err(|e| format!("{what}: {e}"))?;
-        out.status.success().then_some(out.stdout).ok_or_else(|| format!("{what}: {}", String::from_utf8_lossy(&out.stderr)))
-    };
-    let public = ok(Command::new(exe).args(["release", "keygen", "--out"]).arg(&key), "approver keygen")?;
-    write(&dir.join("approver.pub.json"), &String::from_utf8_lossy(&public))?;
-    ok(
-        Command::new(exe)
-            .arg("approve")
-            .arg("--manifest")
-            .arg(contract)
-            .args(["--tool", &approved.tool, "--args"])
-            .arg(dir.join("approved-args.json"))
-            .arg("--task-context")
-            .arg(dir.join("context.json"))
-            .arg("--key")
-            .arg(&key)
-            // Within any approval ttl the contract is likely to set.
-            .arg("--expires")
-            .arg("5m")
-            .arg("--out")
-            .arg(dir.join("approvals")),
-        "approve",
-    )
-    .map(|_| ())
+    for approver in approvers.signers(s, approved) {
+        output(
+            Command::new(s.exe)
+                .arg("approve")
+                .arg("--manifest")
+                .arg(contract)
+                .args(["--tool", &approved.tool, "--args"])
+                .arg(dir.join("approved-args.json"))
+                .arg("--task-context")
+                .arg(dir.join("context.json"))
+                .arg("--key")
+                .arg(&approver.key)
+                // Within any approval ttl the contract is likely to set.
+                .arg("--expires")
+                .arg("5m")
+                .arg("--out")
+                .arg(dir.join("approvals")),
+            "approve",
+        )?;
+    }
+    Ok(())
 }
 
 /// What one run showed.
