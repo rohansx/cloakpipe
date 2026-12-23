@@ -17,6 +17,7 @@ mod commands;
 mod events;
 mod evidence;
 mod gate;
+mod audit;
 mod infer;
 mod keys;
 mod manifest;
@@ -137,6 +138,10 @@ enum Commands {
         #[command(subcommand)]
         action: cert::EvalCommands,
     },
+    /// Report what local coding agents already did (Claude Code, Codex
+    /// sessions): MCP vs built-in calls, servers, secrets touched; export
+    /// MCP calls for `infer`
+    Audit(Box<audit::AuditArgs>),
     /// Draft a contract from tool calls captured in shadow mode
     /// (`mcp-proxy --capture`), or diff captured traffic against one (--diff)
     Infer(Box<infer::InferArgs>),
@@ -268,6 +273,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Ledger { action } => std::process::exit(evidence::run(action)),
         Commands::Verify(args) => std::process::exit(verify::run(args)),
         Commands::Events { action } => std::process::exit(events::run(action)),
+        Commands::Audit(args) => std::process::exit(audit::run(*args)),
         Commands::Infer(args) => std::process::exit(infer::run(*args)),
         Commands::Prove(args) => std::process::exit(prove::run(*args)),
         Commands::ProveStub(args) => std::process::exit(prove::stub::run(args)),
@@ -314,6 +320,7 @@ async fn run(command: Commands, config: String) -> anyhow::Result<()> {
         | Commands::Ledger { .. }
         | Commands::Verify(_)
         | Commands::Events { .. }
+        | Commands::Audit(_)
         | Commands::Infer(_)
         | Commands::Prove(_)
         | Commands::ProveStub(_) => unreachable!("handled above"),
