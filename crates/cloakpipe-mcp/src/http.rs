@@ -12,6 +12,10 @@
 //!   `DELETE /mcp` ends a session. `GET /mcp` is `405`: there is no
 //!   server-to-client stream, so upstream notifications and requests that
 //!   answer no agent request (progress, logging, `list_changed`) are dropped.
+//! - A gate with explicit sessions ([`crate::admin`]) takes an `initialize`
+//!   only with a live session's token in `CloakPipe-Session` (`403`
+//!   otherwise): the `Mcp-Session-Id` it issues is bound to that session for
+//!   good, and every message under it is decided for that session.
 //! - `GET /health` reports the release name, digest and mode (no token
 //!   needed) and, to a caller `/mcp` would admit, the declared tools.
 //! - An `Origin` header must be a loopback origin or the listener's own
@@ -42,21 +46,25 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::proxy::{flush_events, write_line, Action, Interceptor, ProxyContext, Upstream, UpstreamTransport, DEFAULT_SERVER, EVENT_FLUSH, UPSTREAM_UNAVAILABLE};
+use crate::proxy::{flush_events, upstream_command, write_line, Action, Interceptor, ProxyContext, Upstream, UpstreamTransport, DEFAULT_SERVER, EVENT_FLUSH, TOOL_REFUSED, UPSTREAM_UNAVAILABLE};
+use crate::gate::Denial;
 use crate::servers::{StdioServer, DISCOVERY_TIMEOUT};
 use crate::tools_lock::ToolsLock;
 
 /// The session header (both sides).
 const SESSION: &str = "mcp-session-id";
+/// The header an agent presents its session token in (docs/SESSIONS.md): on
+/// `initialize`, and on every `/decide`.
+const SESSION_TOKEN: &str = "cloakpipe-session";
 /// The negotiated protocol version, sent after `initialize` (client side).
 const PROTOCOL_VERSION: &str = "mcp-protocol-version";
 /// How long one upstream exchange may take, SSE stream included.
@@ -401,8 +409,7 @@ impl StdioLink {
     /// runs once its output ends (it exited).
     fn start(command: &[String], deliver: Deliver, closed: Closed) -> Result<Self> {
         anyhow::ensure!(!command.is_empty(), "upstream MCP command is empty");
-        let mut child = Command::new(&command[0])
-            .args(&command[1..])
+        let mut child = upstream_command(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -669,7 +676,9 @@ impl Dispatch {
 struct Hub {
     dispatch: Arc<Dispatch>,
     next_id: AtomicU64,
-    sessions: Mutex<HashSet<String>>,
+    /// `Mcp-Session-Id` -> the id of the session it is bound to (`None`: the
+    /// implicit one).
+    sessions: Mutex<HashMap<String, Option<String>>>,
     token: Option<String>,
     health: Value,
     /// `--decide`: the framework's own tools, behind `/decide` and `/outcome`.
@@ -834,7 +843,7 @@ where
     let hub = Arc::new(Hub {
         dispatch: dispatch.clone(),
         next_id: AtomicU64::new(1),
-        sessions: Mutex::new(HashSet::new()),
+        sessions: Mutex::new(HashMap::new()),
         token: config.token,
         health,
         deferred,
@@ -902,35 +911,55 @@ impl Hub {
     /// `/outcome` request.
     fn admit(&self, headers: &HeaderMap) -> Result<(), Box<Response>> {
         if let Some(token) = &self.token {
-            let given = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split_once(' '))
-                // The scheme is case-insensitive (RFC 9110 11.1).
-                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-                .map(|(_, token)| token.trim());
-            if !given.is_some_and(|g| constant_time_eq(g.as_bytes(), token.as_bytes())) {
-                let mut resp = rpc_error(StatusCode::UNAUTHORIZED, "Unauthorized: a bearer token is required");
-                resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-                return Err(Box::new(resp));
-            }
+            check_bearer(headers, token)?;
         }
-        if !origin_allowed(headers) {
-            return Err(Box::new(rpc_error(StatusCode::FORBIDDEN, "Forbidden: origin not allowed")));
-        }
-        Ok(())
+        check_origin(headers)
     }
 
-    /// A live session from the request's header: `Err` is the response.
-    fn session(&self, headers: &HeaderMap) -> Result<String, Box<Response>> {
+    /// A live MCP session from the request's header, and the session it is
+    /// bound to: `Err` is the response.
+    fn session(&self, headers: &HeaderMap) -> Result<(String, Option<String>), Box<Response>> {
         let Some(session) = headers.get(SESSION).and_then(|v| v.to_str().ok()) else {
             return Err(Box::new(rpc_error(StatusCode::BAD_REQUEST, "Bad Request: the Mcp-Session-Id header is required")));
         };
-        if !self.sessions.lock().map(|s| s.contains(session)).unwrap_or(false) {
-            return Err(Box::new(rpc_error(StatusCode::NOT_FOUND, "Session not found")));
+        match self.sessions.lock().ok().and_then(|s| s.get(session).cloned()) {
+            Some(bound) => Ok((session.to_string(), bound)),
+            None => Err(Box::new(rpc_error(StatusCode::NOT_FOUND, "Session not found"))),
         }
-        Ok(session.to_string())
     }
+}
+
+/// `Authorization: Bearer <token>`, or the `401` to answer with.
+pub(crate) fn check_bearer(headers: &HeaderMap, token: &str) -> Result<(), Box<Response>> {
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        // The scheme is case-insensitive (RFC 9110 11.1).
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim());
+    if given.is_some_and(|g| constant_time_eq(g.as_bytes(), token.as_bytes())) {
+        return Ok(());
+    }
+    let mut resp = rpc_error(StatusCode::UNAUTHORIZED, "Unauthorized: a bearer token is required");
+    resp.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    Err(Box::new(resp))
+}
+
+pub(crate) fn check_origin(headers: &HeaderMap) -> Result<(), Box<Response>> {
+    if origin_allowed(headers) {
+        return Ok(());
+    }
+    Err(Box::new(rpc_error(StatusCode::FORBIDDEN, "Forbidden: origin not allowed")))
+}
+
+/// The id of the session the request presents a token for (`None`: the
+/// implicit one).
+async fn presented_session(hub: &Arc<Hub>, headers: &HeaderMap) -> Result<Option<String>, Denial> {
+    // A header that is not text is no token, not no header.
+    let token = headers.get(SESSION_TOKEN).map(|v| v.to_str().unwrap_or_default().to_string());
+    let hub = hub.clone();
+    tokio::task::spawn_blocking(move || hub.dispatch.interceptor.session_for(token.as_deref())).await.unwrap_or(Err(Denial::FailClosed))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -951,6 +980,21 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
         return true;
     }
     headers.get(header::HOST).and_then(|h| h.to_str().ok()).is_some_and(|h| h.eq_ignore_ascii_case(authority))
+}
+
+/// The answer to an `initialize` without a live session's token.
+fn session_refused(request: Option<&Value>, denial: &Denial) -> Response {
+    let code = denial.code();
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": request.and_then(|r| r.get("id")),
+        "error": {
+            "code": TOOL_REFUSED,
+            "message": format!("refused by CloakPipe: {code} (the CloakPipe-Session header must carry a live session's token)"),
+            "data": { "reason": code },
+        },
+    });
+    plain_json(StatusCode::FORBIDDEN, body)
 }
 
 async fn get_health(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
@@ -978,7 +1022,7 @@ async fn delete_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response
         return *resp;
     }
     match hub.session(&headers) {
-        Ok(session) => {
+        Ok((session, _)) => {
             if let Ok(mut s) = hub.sessions.lock() {
                 s.remove(&session);
             }
@@ -996,11 +1040,14 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
     let mut parsed: Option<Value> = serde_json::from_str(&text).ok();
     let method = parsed.as_ref().and_then(|v| v.get("method")).and_then(Value::as_str).map(str::to_string);
     let initialize = method.as_deref() == Some("initialize");
-    let session = if initialize {
-        None
+    let (session, bound) = if initialize {
+        match presented_session(&hub, &headers).await {
+            Ok(bound) => (None, bound),
+            Err(denial) => return session_refused(parsed.as_ref(), &denial),
+        }
     } else {
         match hub.session(&headers) {
-            Ok(session) => Some(session),
+            Ok((session, bound)) => (Some(session), bound),
             Err(resp) => return *resp,
         }
     };
@@ -1037,8 +1084,8 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
         _ => (text, None),
     };
     let decided = {
-        let hub = hub.clone();
-        tokio::task::spawn_blocking(move || hub.dispatch.interceptor.on_agent_line(&line)).await
+        let (hub, bound) = (hub.clone(), bound.clone());
+        tokio::task::spawn_blocking(move || hub.dispatch.interceptor.on_agent_line_in(bound.as_deref(), &line)).await
     };
     let actions = match decided {
         Ok(actions) => actions,
@@ -1086,7 +1133,7 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
     let issued = if initialize && serde_json::from_str::<Value>(&reply).is_ok_and(|r| r.get("result").is_some()) {
         let session = uuid::Uuid::new_v4().simple().to_string();
         if let Ok(mut s) = hub.sessions.lock() {
-            s.insert(session.clone());
+            s.insert(session.clone(), bound);
         }
         Some(session)
     } else {
@@ -1097,7 +1144,7 @@ async fn post_mcp(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) 
 
 // ── agent side: `/decide` and `/outcome` (`--decide`) ───────────────────
 
-fn plain_json(status: StatusCode, body: Value) -> Response {
+pub(crate) fn plain_json(status: StatusCode, body: Value) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "application/json")],
@@ -1146,10 +1193,12 @@ async fn post_decide(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Byte
     let mode = hub.health.get("mode").cloned();
     let call = serde_json::json!({ "jsonrpc": "2.0", "id": n, "method": "tools/call", "params": { "name": tool, "arguments": arguments } });
     let line = call.to_string();
+    // Without a live session the call is refused by the gate, on the record.
+    let session = presented_session(&hub, &headers).await.unwrap_or_else(|_| Some(String::new()));
     // Decided and held in one step, which a caller that hangs up cannot split.
     let decided = tokio::task::spawn_blocking(move || {
         let mut direct = None;
-        for action in hub.dispatch.interceptor.on_agent_line(&line) {
+        for action in hub.dispatch.interceptor.on_agent_line_in(session.as_deref(), &line) {
             match action {
                 Action::ToAgent(reply) => direct = direct.or(Some(reply)),
                 Action::ToUpstream { server, message } => hub.dispatch.send(&server, message),

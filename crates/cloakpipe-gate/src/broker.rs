@@ -281,10 +281,10 @@ impl ApprovalBroker {
         let (dir, approvers) = gate
             .approvals_config()
             .ok_or("an approval broker needs the approvals directory and approver keys (--approvals, --approver-key)")?;
-        let task_id = gate
-            .task_id()
-            .ok_or("an approval broker needs a task context with a taskId (--task-context): every receipt is signed for it")?
-            .to_string();
+        let implicit = gate.task_id().map(str::to_string);
+        if implicit.is_none() && !gate.has_sessions() {
+            return Err("an approval broker needs a task context with a taskId (--task-context): every receipt is signed for it".into());
+        }
         let verifier = Verifier { release: gate.release().to_string(), approvers: approvers.to_vec(), ttls: gate.approval_ttls() };
         let meta = Meta {
             release_name: gate.release_name().to_string(),
@@ -299,7 +299,7 @@ impl ApprovalBroker {
         let inner = Arc::new(Inner {
             cfg,
             dir: dir.to_path_buf(),
-            implicit: Some(task_id),
+            implicit,
             verifier,
             meta,
             events,

@@ -535,6 +535,25 @@ pub async fn mcp_proxy(config_path: &str, args: crate::gate::McpProxyArgs) -> Re
         Err(code) => std::process::exit(code),
     };
 
+    // The admin API: its own listener, connections and task.
+    let admin = match crate::gate::admin_from_args(&args) {
+        Ok(a) => a,
+        Err(code) => std::process::exit(code),
+    };
+    if let (Some((config, store)), Some(gate)) = (admin, &gate) {
+        let log = match args.ledger.decision_log("sessions") {
+            Ok(log) => log,
+            Err(code) => std::process::exit(code),
+        };
+        let release = (gate.release_name().to_string(), cloakpipe_release::ReleaseHash(gate.release_bytes()));
+        let admin = cloakpipe_mcp::admin::AdminListener::bind(config, store, log, release).await?;
+        tokio::spawn(async move {
+            if let Err(e) = admin.serve().await {
+                eprintln!("error: cloakpipe: the admin API stopped: {e:#}");
+            }
+        });
+    }
+
     // The vault and detector exist only for the opt-in PII transform.
     let pii = if pii {
         let config = if std::path::Path::new(config_path).exists() {

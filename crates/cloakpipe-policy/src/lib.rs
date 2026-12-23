@@ -44,7 +44,7 @@ use std::str::FromStr;
 
 mod counters;
 
-pub use counters::{CounterError, Counters, Window};
+pub use counters::{create_private, retry_busy, CounterError, Counters, Window};
 
 /// The annotation that names a policy.
 pub const ID_ANNOTATION: &str = "id";

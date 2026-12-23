@@ -85,13 +85,14 @@ use cloakpipe_release::v1::Manifest;
 use cloakpipe_release::{AgentRelease, Reference, ReleaseHash};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::broker::{denial_in_force, task_dir, ApprovalBroker, BrokerRequest, RequestStatus};
 use crate::operations::OperationStore;
-use crate::session::Session;
+use crate::session::{Session, SessionError, SessionStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateMode {
@@ -169,6 +170,10 @@ pub enum Denial {
     /// No upstream server serves this tool (several servers): refused in
     /// shadow mode too, as there is nowhere to send it.
     ToolUnavailable,
+    /// The call names no live session of this release (unknown, closed,
+    /// expired, or none where one is needed): refused in shadow mode too, as
+    /// there is no task to decide it against.
+    SessionInvalid,
 }
 
 impl Denial {
@@ -200,6 +205,7 @@ impl Denial {
             Denial::FailClosed => "fail_closed".into(),
             Denial::ToolDrift { .. } => "tool_drift".into(),
             Denial::ToolUnavailable => "tool_unavailable".into(),
+            Denial::SessionInvalid => "session_invalid".into(),
         }
     }
 
@@ -328,6 +334,8 @@ pub enum GateConfigError {
     /// The manifest references a Cedar policy that was not loaded
     /// ([`ToolGate::with_policy`]).
     PolicyNotLoaded,
+    /// A task context (an implicit session) with explicit sessions.
+    TaskContextWithSessions,
 }
 
 impl std::fmt::Display for GateConfigError {
@@ -351,6 +359,10 @@ impl std::fmt::Display for GateConfigError {
             GateConfigError::PolicyNotLoaded => {
                 write!(f, "the manifest references a Cedar policy, which was not loaded with its counter store")
             }
+            GateConfigError::TaskContextWithSessions => write!(
+                f,
+                "a gate with sessions takes no task context (--task-context): a call without a session would be decided against it"
+            ),
         }
     }
 }
@@ -361,6 +373,13 @@ impl std::error::Error for GateConfigError {}
 struct PolicyState {
     engine: PolicyEngine,
     counters: Mutex<Counters>,
+}
+
+/// Explicit sessions: with these there is no implicit one.
+struct Sessions {
+    store: Mutex<SessionStore>,
+    /// The session of every call that names none (a stdio gate's).
+    bound: Option<String>,
 }
 
 /// What Cedar said about a call that passed its contract.
@@ -406,6 +425,8 @@ pub struct ToolGate {
     /// The implicit session: the task context the gate was started with
     /// (never from MCP messages).
     implicit: Session,
+    /// Explicit sessions, instead of the implicit one.
+    sessions: Option<Sessions>,
     /// Approval receipts; `None`: every approval-gated call is refused.
     approvals: Option<Approvals>,
     /// Where approval requests are filed, if anywhere.
@@ -452,6 +473,7 @@ impl ToolGate {
             contract_refs,
             rules: BTreeMap::new(),
             implicit: Session::default(),
+            sessions: None,
             approvals: None,
             broker: None,
             operations: None,
@@ -479,6 +501,7 @@ impl ToolGate {
             contracts_loaded: true,
             rules: manifest.tools().clone(),
             implicit: Session::default(),
+            sessions: None,
             approvals: None,
             broker: None,
             operations: None,
@@ -495,6 +518,47 @@ impl ToolGate {
         }
         self.implicit = Session { id: None, task };
         Ok(self)
+    }
+
+    /// Take explicit sessions, from `store`: every call must then name a live
+    /// one. `bound` is the session of the calls that name none (a stdio
+    /// gate's only session). Not with a task context.
+    pub fn with_sessions(mut self, store: SessionStore, bound: Option<String>) -> Result<Self, GateConfigError> {
+        if self.implicit.task.is_some() {
+            return Err(GateConfigError::TaskContextWithSessions);
+        }
+        self.sessions = Some(Sessions { store: Mutex::new(store), bound });
+        Ok(self)
+    }
+
+    /// Whether calls name explicit sessions.
+    pub fn has_sessions(&self) -> bool {
+        self.sessions.is_some()
+    }
+
+    /// The session every call that names none belongs to.
+    pub fn bound_session(&self) -> Option<&str> {
+        self.sessions.as_ref()?.bound.as_deref()
+    }
+
+    /// The session a call naming `id` is decided for at `now` (unix
+    /// seconds), read anew each time. Without explicit sessions, the implicit
+    /// one, and a call naming any is refused: its limits would not apply.
+    pub fn session(&self, id: Option<&str>, now: i64) -> Result<Cow<'_, Session>, Denial> {
+        let Some(sessions) = &self.sessions else {
+            return if id.is_none() { Ok(Cow::Borrowed(&self.implicit)) } else { Err(Denial::SessionInvalid) };
+        };
+        let id = id.or(sessions.bound.as_deref()).ok_or(Denial::SessionInvalid)?;
+        let store = sessions.store.lock().map_err(|_| Denial::FailClosed)?;
+        let s = store.live(id, &self.release_name, now).map_err(store_failed)?.ok_or(Denial::SessionInvalid)?;
+        Ok(Cow::Owned(Session { id: Some(s.id), task: Some(s.task) }))
+    }
+
+    /// The id of the live session `token` is for.
+    pub fn resolve_session(&self, token: &str, now: i64) -> Result<String, Denial> {
+        let sessions = self.sessions.as_ref().ok_or(Denial::SessionInvalid)?;
+        let store = sessions.store.lock().map_err(|_| Denial::FailClosed)?;
+        store.resolve(token, &self.release_name, now).map_err(store_failed)?.ok_or(Denial::SessionInvalid)
     }
 
     /// Load the manifest's Cedar policy, with `counters` for its
@@ -990,6 +1054,11 @@ impl ToolGate {
             }
         }
     }
+}
+
+fn store_failed(e: SessionError) -> Denial {
+    tracing::error!(error = %e, "session store failed");
+    Denial::FailClosed
 }
 
 /// Seconds since the epoch of an RFC 3339 time; unreadable: `fail_closed`.
