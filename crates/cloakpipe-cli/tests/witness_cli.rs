@@ -25,15 +25,15 @@ type Seen = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 const CONFLICT: &str = r#"{"error":"witness_conflict","message":"no"}"#;
 
 /// A witness answering `POST` with `status` (200: a countersignature, else
-/// `body`).
-fn witness(status: u16, body: &'static str) -> (String, Seen) {
+/// `body`, which for a 3xx is where to).
+fn witness(status: u16, body: &str) -> (String, Seen) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1/gates/g1", listener.local_addr().unwrap());
     let seen: Seen = Arc::default();
-    let log = seen.clone();
+    let (log, body) = (seen.clone(), body.to_string());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            answer(stream, status, body, &log);
+            answer(stream, status, &body, &log);
         }
     });
     (base, seen)
@@ -49,7 +49,8 @@ fn answer(mut stream: std::net::TcpStream, status: u16, refusal: &str, log: &See
     let path = head.split(' ').nth(1).unwrap_or_default().to_string();
     let reply = if status == 200 { countersign(&body) } else { refusal.to_string() };
     log.lock().unwrap().push((path, header("cloakpipe-signature").unwrap_or_default(), body));
-    let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+    let location = if (300..400).contains(&status) { refusal } else { "" };
+    let _ = write!(stream, "HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
 }
 
 fn countersign(body: &[u8]) -> String {
@@ -198,5 +199,28 @@ fn the_flags_are_checked_before_anything_runs() {
     ] {
         let (code, _, err) = proxy(dir.path(), flags);
         assert!(code == 2 && err.contains(says), "{flags:?}: {code} {err}");
+    }
+}
+
+#[test]
+fn a_redirect_is_not_followed() {
+    let (elsewhere, reached) = witness(200, "");
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _) = witness(307, &format!("{elsewhere}/witness"));
+    let (code, out, err) = proxy(dir.path(), &["--witness", &url, "--webhook-secret-file", "secret"]);
+    assert_eq!((code, decisions(&out)), (0, vec![true, true, false]), "{err}");
+    assert!(err.contains("error=HTTP 307"), "a failure to retry: {err}");
+    assert!(reached.lock().unwrap().is_empty(), "neither the body nor its signature went elsewhere");
+}
+
+#[test]
+fn the_gate_checks_countersignatures_with_the_witness_key() {
+    let public = hex::encode(SigningKey::from_bytes(&WITNESS).verifying_key().to_bytes());
+    for (key, says) in [(public, "witness.ok epoch=0"), ("11".repeat(32), "witness.failed epoch=0")] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("w.json"), json!({ "publicKey": key }).to_string()).unwrap();
+        let (url, _) = witness(200, "");
+        let (code, _, err) = proxy(dir.path(), &["--witness", &url, "--witness-key", "w.json", "--webhook-secret-file", "secret"]);
+        assert!(code == 0 && err.contains(says), "{says}: {err}");
     }
 }

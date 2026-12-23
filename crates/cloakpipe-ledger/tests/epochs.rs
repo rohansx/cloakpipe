@@ -299,7 +299,7 @@ fn witnessed(dir: &tempfile::TempDir, replies: Vec<WitnessReply>) -> (AnchorSche
         log.lock().unwrap().push(head.epoch);
         let mut script = script.lock().unwrap();
         if script.is_empty() { WitnessReply::Signed(envelope(head)) } else { script.remove(0) }
-    }));
+    }), vec![]);
     let policy = AnchorPolicy { every: Some(1), interval: None, retry: Duration::from_secs(30) };
     (AnchorScheduler::new(store(dir), key(), anchorer, policy, Instant::now()), asked)
 }
@@ -378,4 +378,64 @@ fn a_server_without_a_witness_is_asked_once() {
     append(&mut s, &k, 1);
     sched.flush().unwrap();
     assert_eq!(asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_later_countersignature_replaces_a_stored_one_but_never_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, k) = (store(&dir), key());
+    append(&mut s, &k, 1);
+    s.seal_epoch(&k, now()).unwrap().unwrap();
+    let (a, b) = (serde_json::json!("a"), serde_json::json!("b"));
+    s.set_epoch_witness(0, Ok(&a)).unwrap();
+    s.set_epoch_witness(0, Ok(&b)).unwrap();
+    assert_eq!(s.epochs().unwrap()[0].witness, Some(b.clone()));
+    s.set_epoch_witness(0, Err("t1".into())).unwrap();
+    s.set_epoch_witness(0, Ok(&a)).unwrap();
+    s.set_epoch_witness(0, Err("t2".into())).unwrap();
+    let e = &s.epochs().unwrap()[0];
+    assert_eq!((e.witness_conflict.as_deref(), &e.witness), (Some("t1"), &Some(b)), "the first refusal stands");
+}
+
+/// [`envelope`], signed with `seed`.
+fn signed(head: &EpochHead, seed: u8) -> serde_json::Value {
+    use ed25519_dalek::Signer;
+    let mut e = envelope(head);
+    let payload = BASE64_STANDARD.decode(e["payload"].as_str().unwrap()).unwrap();
+    let message = [format!("DSSEv1 1 x {} ", payload.len()).as_bytes(), &payload].concat();
+    let sig = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).sign(&message);
+    e["signatures"] = serde_json::json!([{ "sig": BASE64_STANDARD.encode(sig.to_bytes()) }]);
+    e
+}
+
+#[test]
+fn with_the_witness_key_only_a_valid_countersignature_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, k) = (store(&dir), key());
+    append(&mut s, &k, 1);
+    // Stored without a key: nobody could tell it was not signed.
+    let (mut sched, _) = witnessed(&dir, vec![]);
+    sched.tick(Instant::now()).unwrap();
+    append(&mut s, &k, 1);
+    s.seal_epoch(&k, now()).unwrap().unwrap();
+    let heads: Vec<EpochHead> = s.epochs().unwrap().into_iter().map(|e| e.head).collect();
+    assert_eq!(s.epochs().unwrap()[0].witness, Some(envelope(&heads[0])));
+
+    // Epoch 1's first reply has a bad signature; then all are good.
+    let public = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+    let mut seeds = vec![8];
+    let witness = move |h: &EpochHead| WitnessReply::Signed(signed(h, seeds.pop().unwrap_or(7)));
+    let policy = AnchorPolicy { every: None, interval: None, retry: Duration::from_secs(30) };
+    let anchorer = Anchorer::new(None, None).with_witness(Box::new(witness), vec![public]);
+    let t = Instant::now();
+    let mut sched = AnchorScheduler::new(store(&dir), key(), anchorer, policy, t);
+    let events = sched.tick(t).unwrap();
+    assert!(matches!(&events[..], [AnchorEvent::WitnessFailed { epoch: 1, error, .. }] if error.contains("trusted witness key")), "{events:?}");
+    assert_eq!(s.epochs().unwrap()[1].witness, None);
+    assert_eq!(s.epochs().unwrap()[0].witness, Some(envelope(&heads[0])), "kept until there is a better one");
+    let events = sched.tick(t + Duration::from_secs(30)).unwrap();
+    assert!(matches!(events[..], [AnchorEvent::Witnessed { epoch: 1, .. }, AnchorEvent::Witnessed { epoch: 0, .. }]), "{events:?}");
+    let stored: Vec<_> = s.epochs().unwrap().into_iter().map(|e| e.witness.unwrap()).collect();
+    assert_eq!(stored, [signed(&heads[0], 7), signed(&heads[1], 7)]);
+    assert!(sched.flush().unwrap().is_empty());
 }

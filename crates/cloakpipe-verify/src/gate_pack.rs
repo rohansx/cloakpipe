@@ -12,7 +12,7 @@
 //! gate.pub.json                 {"keyid", "publicKey"} of the gate signing key
 //! manifests.json                {"releases", "policy_versions", "policy_digests"}
 //! anchors/epoch-<n>.json        {"epoch": <cloakpipe.epoch/v1 head>, "anchors": [...]}, and
-//!                               "witness" (a DSSE envelope) or "witness_conflict"
+//!                               "witness" (a DSSE envelope) when countersigned
 //! ```
 //!
 //! Checks:
@@ -39,8 +39,9 @@
 //!   epoch's number, digests, entry count and signer; the times are held
 //!   against it as against an anchor. It is not an anchor: an epoch with a
 //!   valid one and no anchor is listed as such, and fails with
-//!   [`PackTrust::require_anchors`]. An epoch the witness refused fails
-//!   always.
+//!   [`PackTrust::require_anchors`]. A refusal by the
+//!   witness (`witness_conflicts` in `pack.json`, of any epoch of the
+//!   ledger) fails always.
 //! - **gaps**: a missing epoch number, entries no epoch covers before or
 //!   between epochs, an epoch without any anchor. Entries after the last
 //!   epoch are reported as the unanchored tail; they fail only with
@@ -81,7 +82,8 @@ pub struct PackTrust {
     /// The witness's public keys. Empty: countersignatures are counted, not
     /// checked.
     pub witness_keys: Vec<[u8; 32]>,
-    /// Fail when an epoch has no countersignature.
+    /// Fail when an epoch has no countersignature, or entries after the last
+    /// epoch have none yet.
     pub require_witness: bool,
 }
 
@@ -153,10 +155,10 @@ impl PackReport {
             && !self.witness_missing()
     }
 
-    /// `--require-witness`, and an epoch (or the whole ledger) has none.
+    /// `--require-witness`, and an epoch has none or entries are in no epoch.
     fn witness_missing(&self) -> bool {
         let unwitnessed = self.unwitnessed.as_ref().is_none_or(|u| !u.is_empty());
-        self.require_witness && (unwitnessed || (self.epochs == 0 && self.entries > 0))
+        self.require_witness && (unwitnessed || self.unanchored_tail.is_some())
     }
 
     fn witness_line(&self) -> String {
@@ -235,7 +237,7 @@ impl PackReport {
             out.push_str("FAIL: an epoch has no RFC 3161 or Rekor anchor (--require-anchors)\n");
         }
         if self.witness_missing() {
-            out.push_str("FAIL: not every epoch is countersigned by the witness (--require-witness)\n");
+            out.push_str("FAIL: not every entry is in an epoch the witness countersigned (--require-witness)\n");
         }
         out.push_str(if self.ok() { "result: OK\n" } else { "result: FAIL\n" });
         out
@@ -342,6 +344,8 @@ pub fn verify_pack(tar: &[u8], trust: &PackTrust) -> PackReport {
     if let Some(signer) = manifest.get("signer").and_then(Value::as_str).filter(|s| keys.contains_key(*s)) {
         r.gate_key = Some(signer.to_string());
     }
+
+    check_conflicts(&manifest["witness_conflicts"], &mut r.failures);
 
     // Entries.
     let entries = match by_name.get("entries.jsonl").map(|d| std::str::from_utf8(d)) {
@@ -655,13 +659,25 @@ fn check_anchors(
     }
 }
 
+/// The refusals recorded in `pack.json`: each is a failure, as is a member
+/// that is not a list of them.
+fn check_conflicts(recorded: &Value, failures: &mut Vec<String>) {
+    if recorded.is_null() {
+        return;
+    }
+    let Some(list) = recorded.as_array() else {
+        return failures.push("pack.json: witness_conflicts is not a list".into());
+    };
+    for c in list {
+        let at = c["refused_at"].as_str().and_then(parse_rfc3339_secs).map_or("an unknown time".to_string(), rfc3339_from_unix);
+        let epoch = c["epoch"].as_u64().map_or("?".to_string(), |n| n.to_string());
+        failures.push(format!("epoch {epoch}: the witness refused it at {at}: it had countersigned a different history"));
+    }
+}
+
 /// Whether the epoch carries a countersignature that verifies under a
 /// supplied witness key. Everything else about it goes in the report.
 fn check_witness(n: u64, body: &Value, head: &Head, by_seq: &BTreeMap<u64, &Value>, trust: &PackTrust, r: &mut PackReport) -> bool {
-    if let Some(at) = body.get("witness_conflict").filter(|v| !v.is_null()) {
-        let at = at.as_str().and_then(parse_rfc3339_secs).map_or("an unknown time".to_string(), rfc3339_from_unix);
-        r.failures.push(format!("epoch {n}: the witness refused it at {at}: it had countersigned a different history"));
-    }
     let envelope = body.get("witness").filter(|v| !v.is_null());
     r.witness_total += usize::from(envelope.is_some());
     let Some(unwitnessed) = r.unwitnessed.as_mut() else { return false };

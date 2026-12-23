@@ -7,7 +7,6 @@
 //! One attempt per call; the ledger's anchoring thread decides when to ask
 //! again ([`cloakpipe_ledger::anchoring`]).
 
-use crate::events::delivery::client;
 use crate::events::webhook::{sign, SIGNATURE_HEADER};
 use cloakpipe_ledger::anchoring::{Witness, WitnessReply};
 use cloakpipe_ledger::epoch::EpochHead;
@@ -29,7 +28,10 @@ pub fn http_witness(url: String, secret: Vec<u8>) -> Witness {
     let mut http = None;
     Box::new(move |head| {
         if http.is_none() {
-            http = client(TIMEOUT);
+            // A redirect would hand the request and its signature to another
+            // address: it is a failure like any other.
+            let builder = reqwest::blocking::Client::builder().timeout(TIMEOUT).redirect(reqwest::redirect::Policy::none());
+            http = builder.user_agent(concat!("cloakpipe/", env!("CARGO_PKG_VERSION"))).build().ok();
         }
         match &http {
             Some(http) => ask(http, &url, &secret, head).unwrap_or_else(WitnessReply::Failed),

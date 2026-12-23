@@ -20,7 +20,7 @@ use cloakpipe_anchor::anchor::rekor::RekorClient;
 use cloakpipe_anchor::anchor::rfc3161::TsaClient;
 use cloakpipe_anchor::receipt::ExternalReceipt;
 use ed25519_dalek::SigningKey;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -60,18 +60,23 @@ pub struct Anchorer {
     tsa: Option<TsaClient>,
     rekor: Option<RekorClient>,
     witness: Option<Witness>,
+    /// Keys a countersignature must verify under to be kept; empty: only
+    /// what it says is checked.
+    witness_keys: Vec<[u8; 32]>,
 }
 
 impl Anchorer {
     /// With neither, epochs are sealed but not anchored (a witness may
     /// still countersign them).
     pub fn new(tsa: Option<TsaClient>, rekor: Option<RekorClient>) -> Self {
-        Self { tsa, rekor, witness: None }
+        Self { tsa, rekor, witness: None, witness_keys: Vec::new() }
     }
 
-    /// Also have every epoch countersigned by `witness`.
-    pub fn with_witness(self, witness: Witness) -> Self {
-        Self { witness: Some(witness), ..self }
+    /// Also have every epoch countersigned by `witness`. With `keys`, only a
+    /// countersignature that verifies under one of them is kept, and a
+    /// stored one that does not is asked for again.
+    pub fn with_witness(self, witness: Witness, keys: Vec<[u8; 32]>) -> Self {
+        Self { witness: Some(witness), witness_keys: keys, ..self }
     }
 
     /// The anchor kinds configured, sorted.
@@ -188,12 +193,15 @@ pub struct AnchorScheduler {
     /// When the witness may be asked again, and its failures in a row.
     witness_after: Option<Instant>,
     witness_failures: u32,
+    /// Epochs whose stored countersignature does not verify; `None` until
+    /// they are looked for.
+    doubtful: Option<VecDeque<EpochHead>>,
 }
 
 impl AnchorScheduler {
     /// `started` is when the interval starts counting.
     pub fn new(store: LedgerStore, key: GateKey, anchorer: Anchorer, policy: AnchorPolicy, started: Instant) -> Self {
-        Self { store, key, anchorer, policy, last_seal: started, failed_at: HashMap::new(), witness_after: None, witness_failures: 0 }
+        Self { store, key, anchorer, policy, last_seal: started, failed_at: HashMap::new(), witness_after: None, witness_failures: 0, doubtful: None }
     }
 
     /// Seal if due, then anchor every epoch missing an anchor whose retry
@@ -294,7 +302,17 @@ impl AnchorScheduler {
     fn witness_pending(&mut self, now: Option<Instant>, events: &mut Vec<AnchorEvent>) -> Result<(), StoreError> {
         let Some(witness) = self.anchorer.witness.as_mut() else { return Ok(()) };
         let waiting = matches!((now, self.witness_after), (Some(now), Some(after)) if now < after);
-        let heads = if waiting { Vec::new() } else { self.store.unwitnessed_epochs(WITNESS_BATCH)? };
+        let keys = &self.anchorer.witness_keys;
+        if self.doubtful.is_none() {
+            let stored = if keys.is_empty() { Vec::new() } else { self.store.epochs()? };
+            let bad = |e: &StoredEpoch| e.witness_conflict.is_none() && e.witness.as_ref().is_some_and(|w| check(w, &e.head, keys).is_err());
+            self.doubtful = Some(stored.into_iter().filter(bad).map(|e| e.head).collect());
+        }
+        let doubtful = self.doubtful.get_or_insert_default();
+        let mut heads = if waiting { Vec::new() } else { self.store.unwitnessed_epochs(WITNESS_BATCH)? };
+        if !waiting {
+            heads.extend(doubtful.iter().take(WITNESS_BATCH - heads.len()).cloned());
+        }
         let started = Instant::now();
         let mut pause = (heads.len() == WITNESS_BATCH).then_some(WITNESS_PAUSE);
         for h in heads {
@@ -303,7 +321,7 @@ impl AnchorScheduler {
                 break;
             }
             let (epoch, first_seq, last_seq) = (h.epoch, h.first_seq, h.last_seq);
-            match checked(witness(&h), &h) {
+            match checked(witness(&h), &h, keys) {
                 WitnessReply::Signed(envelope) => {
                     self.store.set_epoch_witness(epoch, Ok(&envelope))?;
                     events.push(AnchorEvent::Witnessed { epoch, first_seq, last_seq });
@@ -326,6 +344,7 @@ impl AnchorScheduler {
                 }
             }
             self.witness_failures = 0;
+            doubtful.retain(|d| d.epoch != epoch);
         }
         if !waiting {
             self.witness_after = pause.map(|p| now.unwrap_or(started) + p);
@@ -334,14 +353,22 @@ impl AnchorScheduler {
     }
 }
 
-/// A countersignature is kept only if it is about `head`. Its signature is
-/// for the auditor to check, who brings the witness's key.
-fn checked(reply: WitnessReply, head: &EpochHead) -> WitnessReply {
+/// A countersignature is kept only if it is about `head` and, with `keys`,
+/// signed by one of them.
+fn checked(reply: WitnessReply, head: &EpochHead, keys: &[[u8; 32]]) -> WitnessReply {
     let WitnessReply::Signed(envelope) = reply else { return reply };
-    let head = serde_json::to_value(head).expect("an epoch serializes");
-    match cloakpipe_verify::witness::check_statement(&envelope, &head) {
+    match check(&envelope, head, keys) {
         Ok(_) => WitnessReply::Signed(envelope),
         Err(e) => WitnessReply::Failed(format!("the reply does not countersign this epoch: {e}")),
+    }
+}
+
+fn check(envelope: &serde_json::Value, head: &EpochHead, keys: &[[u8; 32]]) -> Result<i64, String> {
+    let head = serde_json::to_value(head).expect("an epoch serializes");
+    if keys.is_empty() {
+        cloakpipe_verify::witness::check_statement(envelope, &head)
+    } else {
+        cloakpipe_verify::witness::verify(envelope, &head, keys)
     }
 }
 

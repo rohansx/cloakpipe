@@ -357,14 +357,18 @@ impl LedgerStore {
     }
 
     /// Record the witness's answer about epoch `epoch`: its countersignature,
-    /// or (`Err`) when it refused the epoch. The first answer is kept.
+    /// or (`Err`) when it refused the epoch. A later countersignature
+    /// replaces an earlier one; a refusal stands, and hides neither.
     pub fn set_epoch_witness(&mut self, epoch: u64, answer: Result<&serde_json::Value, String>) -> Result<(), StoreError> {
         let (envelope, conflict) = match answer {
             Ok(v) => (Some(serde_json::to_string(v)?), None),
             Err(at) => (None, Some(at)),
         };
         self.conn.execute(
-            "INSERT OR IGNORE INTO epoch_witness (epoch, envelope_json, conflict_at) VALUES (?1, ?2, ?3)",
+            "INSERT INTO epoch_witness (epoch, envelope_json, conflict_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (epoch) DO UPDATE SET
+                envelope_json = COALESCE(excluded.envelope_json, envelope_json), conflict_at = excluded.conflict_at
+             WHERE conflict_at IS NULL",
             params![epoch as i64, envelope, conflict],
         )?;
         Ok(())

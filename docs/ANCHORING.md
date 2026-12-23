@@ -94,7 +94,11 @@ cloakpipe mcp-proxy --manifest release.yaml --upstream "…" \
   anchored too, as above. Epochs sealed before the flag was set are sent as
   well.
 - The countersignature is stored with the epoch and exported with it. The
-  gate checks that it is about this epoch; the auditor checks the signature.
+  gate checks that it is about this epoch, and with `--witness-key FILE`
+  (the witness's published keys, below) that it is signed by the witness. Pass
+  it: without the key a bad signature is stored, and noticed only by the
+  auditor. A restart with the key asks again for the ones that do not verify.
+- Redirects are not followed.
 - This runs on the anchoring thread. A witness that is slow or down never
   delays or changes a decision. The gate logs `witness.failed`, raises no
   event, and asks again after 30 seconds, then after twice as long each time up
@@ -105,8 +109,9 @@ cloakpipe mcp-proxy --manifest release.yaml --upstream "…" \
   countersigned a different history of this ledger. The ledger was rewritten
   or restored from an old copy, or another gate uses its key. The gate keeps
   deciding. It raises an `anchor.failed` event with reason
-  `witness_conflict`, and records the refusal with the epoch for good: the
-  export warns, and `cloakpipe verify` fails.
+  `witness_conflict`, and records the refusal for good: every
+  export carries it, whatever its `--since` / `--until`, and `cloakpipe
+  verify` fails.
 
 The auditor takes the witness's public keys from the witness, not from the
 operator:
@@ -120,16 +125,20 @@ cloakpipe verify audit-pack.tar --key <gate public key> --witness-key witness.js
 `--witness-key` takes that list or a `release keygen` key file, and can be
 repeated. A countersignature that does not verify, or is about something
 else, fails. An epoch without one is listed, and fails with
-`--require-witness`. Entries after the last epoch are not witnessed yet, and
-are listed as `unanchored`.
+`--require-witness`. So do entries after the last epoch, listed as
+`unanchored`: they are not witnessed yet, and could have been rewritten. Stop
+the gate, or wait for the next epoch, before such an export. A pack cannot
+show entries that were cut off its end: compare its last epoch with the last
+one the witness has.
 
 A countersignature is not an anchor. An epoch with a valid one and no RFC
 3161 or Rekor anchor is listed as `not anchored: epoch <n> (witnessed
 only)`, and fails with `--require-anchors`. Without `--witness-key`,
 countersignatures are counted and not checked, and such an epoch is a gap.
 
-In the pack, `anchors/epoch-<n>.json` gains `witness`, a DSSE envelope, or
-`witness_conflict`, the time of the refusal. The envelope's payload is:
+In the pack, `anchors/epoch-<n>.json` gains `witness`, a DSSE envelope, and
+`pack.json` gains `witness_conflicts`, a list of `{"epoch", "refused_at"}`,
+when there are any. The envelope's payload is:
 
 ```json
 { "type": "cloakpipe.witness/v1", "ledger_key_id": "ed25519:<16 hex>", "epoch": 12,

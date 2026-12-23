@@ -6,13 +6,14 @@
 //! entries.jsonl                 decision entries, one per line, in seq order
 //! gate.pub.json                 {"keyid", "publicKey"} of the gate signing key
 //! manifests.json                the manifest and policy digests the entries name
-//! anchors/epoch-<n>.json        {"epoch": <epoch head>, "anchors": [<receipts>]}, and when
-//!                               a witness answered, "witness": <DSSE envelope> or
-//!                               "witness_conflict": <when it refused, RFC 3339>
+//! anchors/epoch-<n>.json        {"epoch": <epoch head>, "anchors": [<receipts>]}, and
+//!                               "witness": <DSSE envelope> when countersigned
 //! ```
 //!
 //! `pack.json` lists every other file with its `sha256:` digest, the seq
-//! range, the time range asked for and the epochs included. Its
+//! range, the time range asked for and the epochs included, and in
+//! `witness_conflicts` every epoch of the ledger a witness refused, with the
+//! time (absent when there is none). Its
 //! `pack_hash` = SHA-256(`cloakpipe.audit-pack.v1` `\n` canonical JSON of
 //! the manifest without `pack_hash` and `sig`), and `sig` is Ed25519 over
 //! those 32 bytes by the gate key named in `signer`.
@@ -64,7 +65,8 @@ pub struct Pack {
     pub last_seq: Option<u64>,
     /// The epochs included.
     pub epochs: Vec<u64>,
-    /// The epochs among them the witness refused as contradicting its record.
+    /// Every epoch of the ledger the witness refused as contradicting its
+    /// record, in the pack or not.
     pub witness_conflicts: Vec<u64>,
 }
 
@@ -124,6 +126,9 @@ pub fn export_pack(store: &LedgerStore, key: &GateKey, range: &PackRange, now: D
         Some((lo, hi)) => all.into_iter().filter(|e| e.seq >= lo && e.seq <= hi).collect(),
         None => Vec::new(),
     };
+    // Every refusal on record, whatever the range: a pack must not be able to
+    // leave out that the ledger's history was contradicted.
+    let conflicts: Vec<(u64, String)> = epochs.iter().filter_map(|e| Some((e.head.epoch, e.witness_conflict.clone()?))).collect();
     let included: Vec<_> = match bounds {
         Some((lo, hi)) => epochs.into_iter().filter(|ep| ep.head.first_seq <= hi && ep.head.last_seq >= lo).collect(),
         None => Vec::new(),
@@ -149,9 +154,6 @@ pub fn export_pack(store: &LedgerStore, key: &GateKey, range: &PackRange, now: D
         if let Some(w) = &ep.witness {
             body["witness"] = w.clone();
         }
-        if let Some(at) = &ep.witness_conflict {
-            body["witness_conflict"] = json!(at);
-        }
         files.push((epoch_file(ep.head.epoch), pretty(&body)));
     }
 
@@ -169,6 +171,9 @@ pub fn export_pack(store: &LedgerStore, key: &GateKey, range: &PackRange, now: D
         "files": files.iter().map(|(n, d)| (n.clone(), Value::String(sha256_ref(d)))).collect::<serde_json::Map<_, _>>(),
         "signer": key.keyid(),
     });
+    if !conflicts.is_empty() {
+        manifest["witness_conflicts"] = conflicts.iter().map(|(n, at)| json!({ "epoch": n, "refused_at": at })).collect();
+    }
     let h = pack_hash(&manifest);
     manifest["pack_hash"] = Value::String(hex::encode(h));
     manifest["sig"] = Value::String(hex::encode(key.sign(&h)));
@@ -182,7 +187,7 @@ pub fn export_pack(store: &LedgerStore, key: &GateKey, range: &PackRange, now: D
         first_seq: entries.first().map(|e| e.seq),
         last_seq: entries.last().map(|e| e.seq),
         epochs: included.iter().map(|e| e.head.epoch).collect(),
-        witness_conflicts: included.iter().filter(|e| e.witness_conflict.is_some()).map(|e| e.head.epoch).collect(),
+        witness_conflicts: conflicts.into_iter().map(|(n, _)| n).collect(),
     })
 }
 

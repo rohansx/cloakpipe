@@ -43,11 +43,14 @@ credentials.
 
 The target is only the program's base name or the URL's host. Arguments,
 paths, ports, queries and values are never shown or sent; a target that
-cannot be reduced to that is `unknown`. File paths appear in the table, not
+cannot be reduced to that, such as a path with spaces, is `unknown`. A server
+name that is a URL or a path, or looks like a credential, is replaced by
+`redacted-1`, `redacted-2` and so on. File paths appear in the table, not
 in the JSON.
 
 A server is **gated** when its entry starts `cloakpipe mcp-proxy` with a
-`--manifest`, in shadow mode too.
+`--manifest`, in shadow mode too. An entry with a URL never is, whatever its
+command.
 
 ## What it does not see
 

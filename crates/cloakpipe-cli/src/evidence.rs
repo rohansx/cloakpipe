@@ -148,6 +148,12 @@ pub struct AnchoringArgs {
     /// down never delays or changes a decision.
     #[arg(long = "witness", value_name = "URL")]
     pub witness: Option<String>,
+    /// Public key(s) of the witness (repeatable): the list it publishes at
+    /// /.well-known/cloakpipe-witness.json, or a key file. Only a
+    /// countersignature that verifies is then stored, and a stored one that
+    /// does not is asked for again.
+    #[arg(long = "witness-key", value_name = "FILE", requires = "witness")]
+    pub witness_keys: Vec<PathBuf>,
 }
 
 /// How often `--witness` alone seals an epoch.
@@ -246,7 +252,7 @@ impl AnchoringArgs {
         let policy = AnchorPolicy { every: self.anchor_every, interval: self.anchor_interval, retry: Duration::from_secs(30) };
         let anchorer = Anchorer::new(tsa, rekor);
         let anchorer = match witness {
-            Some(w) => anchorer.with_witness(w),
+            Some(w) => anchorer.with_witness(w, crate::verify::witness_keys(&self.witness_keys)?),
             None => anchorer,
         };
         Ok(Some((anchorer, policy)))

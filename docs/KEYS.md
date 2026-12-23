@@ -173,7 +173,7 @@ evidence itself:
 |---|---|---|
 | RFC 3161 TSA roots | the freetsa.org and DigiCert roots built into `cloakpipe-verify` (`crates/cloakpipe-verify/trust/`) | `--tsa-root <pem>` on `mcp-proxy` and on `verify` |
 | Rekor public key | rekor.sigstore.dev's key, built in | `--rekor-key <pem>` on `mcp-proxy` and on `verify` |
-| Ledger witness public keys | none: countersignatures are then not checked | `--witness-key <file>` on `verify` ([ANCHORING.md](ANCHORING.md#a-witness)) |
+| Ledger witness public keys | none: countersignatures are then not checked | `--witness-key <file>` on `mcp-proxy` and on `verify` ([ANCHORING.md](ANCHORING.md#a-witness)) |
 
 Auditors should compare the fingerprints of these roots with the ones the
 services publish, out of band, rather than trust the copy in a binary the

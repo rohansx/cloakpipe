@@ -128,7 +128,7 @@ fn a_missing_or_malformed_file_is_reported_and_the_rest_is_read() {
     let out = discover(dir.path(), &["--json"]);
     assert!(out.status.success());
     let (v, err) = (serde_json::from_slice::<Value>(&out.stdout).unwrap(), text(&out.stderr));
-    assert_eq!(names(&v), ["evil\u{1b}[2J", "ws", "copilot", "play", "profiled"]);
+    assert_eq!(names(&v), ["redacted-1", "ws", "copilot", "play", "profiled"]);
     assert!(err.contains("mcp.json: malformed: not JSON (line 1)") && err.contains("config.toml: malformed: not TOML (line 2)"), "{err}");
     assert!(err.contains("\"empty\" has no command or url") && !err.contains(SECRET), "{err}");
     let table = text(&discover(dir.path(), &[]).stdout);
@@ -200,5 +200,57 @@ fn a_report_is_refused_without_a_token_or_over_clear_text() {
         let out = discover(dir.path(), args);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out.stderr));
         assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn a_name_that_is_a_url_a_credential_or_unprintable_is_redacted_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    fixtures(dir.path());
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let bad = [
+        "https://jane:hunter2@internal.example/mcp?key=hunter2".to_string(),
+        "jane:hunter2@internal.example".to_string(),
+        "internal.example/mcp?key=hunter2".to_string(),
+        "/home/hunter2/srv".to_string(),
+        token,
+        "f3a9c1d27b8e4f60a5c2".to_string(),
+        "KEY=hunter2".to_string(),
+        "c1\u{9b}2Jhunter2".to_string(),
+        "bidi\u{202e}hunter2".to_string(),
+        "bidi\u{2066}hunter2".to_string(),
+    ];
+    let good = ["github", "io.github.user/server", "@scope/pkg", "My server 2", "caf\u{e9}"];
+    let entry = |n: &str| (n.to_string(), json!({ "command": "npx" }));
+    // The last one has neither a command nor a URL: named in a warning.
+    let mut servers: serde_json::Map<String, Value> = bad.iter().map(String::as_str).chain(good).map(entry).collect();
+    servers.insert("https://hunter2.example".into(), json!({}));
+    write(&dir.path().join("project/.mcp.json"), &json!({ "mcpServers": servers }).to_string());
+    let (raw, table) = (discover(dir.path(), &["--json"]), discover(dir.path(), &[]));
+    let v: Value = serde_json::from_slice(&raw.stdout).unwrap();
+    let project: Vec<&str> = names(&v).into_iter().filter(|n| *n != "local-db").collect();
+    for n in good {
+        assert!(project.contains(&n), "{n}: {project:?}");
+    }
+    assert_eq!(project.iter().filter(|n| n.starts_with("redacted-")).count(), bad.len(), "none is lost: {project:?}");
+    for out in [&raw.stdout, &raw.stderr, &table.stdout, &table.stderr] {
+        let out = text(out);
+        assert!(!["hunter2", "jane", "ghp_", "f3a9c1"].iter().any(|s| out.contains(s)), "{out}");
+        assert!(!out.contains(['\u{9b}', '\u{202e}', '\u{2066}']), "{out:?}");
+    }
+}
+
+#[test]
+fn control_and_bidi_characters_in_other_fields_are_neutralised() {
+    let dir = tempfile::tempdir().unwrap();
+    fixtures(dir.path());
+    let project = dir.path().join("p\u{202e}q\u{9b}");
+    write(&project.join(".mcp.json"), r#"{"mcpServers":{"x":{"command":"npx"}}}"#);
+    write(&project.join(".cursor/mcp.json"), "nope");
+    let project = project.to_str().unwrap();
+    for json in [&["--json"][..], &[]] {
+        let out = discover(dir.path(), &[json, &["--machine", "m\u{9b}\u{2069}", "--project", project]].concat());
+        let all = text(&out.stdout) + &text(&out.stderr);
+        assert!(out.status.success() && all.contains("p?q?") && !all.contains(['\u{9b}', '\u{202e}', '\u{2069}']), "{all:?}");
     }
 }

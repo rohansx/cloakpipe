@@ -353,17 +353,18 @@ fn with_epochs(tar: &[u8], edit: impl Fn(u64, &mut Value)) -> Vec<u8> {
 
 #[test]
 fn countersignatures_are_checked_with_the_witness_key() {
-    let e = honest();
+    let mut e = honest();
+    e.epoch(); // No tail: --require-witness covers it.
     let plain = e.pack();
     let trust = PackTrust { witness_keys: vec![[0; 32], witness_public()], ..e.trust() };
     let strict = PackTrust { require_witness: true, ..trust.clone() };
     let all = with_epochs(&plain, |_, b| b["witness"] = countersign(&b["epoch"], WITNESS, |_| {}));
     let r = verify_pack(&all, &strict);
-    assert!(r.ok() && r.render().contains("witnessed: 2/2 epochs\n"), "{}", r.render());
+    assert!(r.ok() && r.render().contains("witnessed: 3/3 epochs\n"), "{}", r.render());
 
     // Without the key the verdict is what it was, and the report says so.
     let r = verify_pack(&all, &e.trust());
-    assert!(r.ok() && r.render().contains("witnessed: 2 epoch(s) carry a countersignature, not checked"), "{}", r.render());
+    assert!(r.ok() && r.render().contains("witnessed: 3 epoch(s) carry a countersignature, not checked"), "{}", r.render());
     assert!(!verify_pack(&plain, &e.trust()).render().contains("witness"));
 
     // An epoch without one is named, and fails only when one is required.
@@ -373,7 +374,7 @@ fn countersignatures_are_checked_with_the_witness_key() {
         }
     });
     let r = verify_pack(&one, &trust);
-    assert!(r.ok() && r.render().contains("witnessed: 1/2 epochs, not epoch 1\n"), "{}", r.render());
+    assert!(r.ok() && r.render().contains("witnessed: 1/3 epochs, not epoch 1, 2\n"), "{}", r.render());
     let r = verify_pack(&one, &strict);
     assert!(!r.ok() && r.render().contains("(--require-witness)"), "{}", r.render());
 }
@@ -407,8 +408,22 @@ fn a_countersignature_must_be_the_witness_own_and_of_this_epoch() {
 #[test]
 fn an_epoch_the_witness_refused_fails_without_its_key_too() {
     let e = honest();
-    let r = verify_pack(&with_epochs(&e.pack(), |_, b| b["witness_conflict"] = "2026-12-01T00:00:00Z".into()), &e.trust());
-    assert!(!r.ok() && r.render().contains("the witness refused it at 2026-12-01"), "{}", r.render());
+    let recorded = |v: Value| {
+        let pack = resigned(&e.pack(), |fs| {
+            let (_, data) = fs.iter_mut().find(|(n, _)| n == "pack.json").unwrap();
+            let mut manifest: Value = serde_json::from_slice(data).unwrap();
+            manifest["witness_conflicts"] = v.clone();
+            *data = serde_json::to_vec(&manifest).unwrap();
+        });
+        verify_pack(&pack, &e.trust())
+    };
+    assert!(recorded(serde_json::json!([])).ok());
+    // Of an epoch in the pack or not.
+    for n in [0, 99] {
+        let r = recorded(serde_json::json!([{ "epoch": n, "refused_at": "2026-12-01T00:00:00Z" }]));
+        assert!(!r.ok() && r.render().contains(&format!("epoch {n}: the witness refused it at 2026-12-01")), "{}", r.render());
+    }
+    assert!(!recorded("x".into()).ok() && !recorded(serde_json::json!([1])).ok());
 }
 
 #[test]
@@ -446,4 +461,13 @@ fn witness_keys_are_read_from_a_key_file_or_the_published_list() {
     for bad in ["", "{}", r#"{"keys":[]}"#, r#"{"publicKey":"11"}"#] {
         assert!(keys_from_json(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn require_witness_covers_the_entries_after_the_last_epoch() {
+    let e = honest();
+    let strict = PackTrust { witness_keys: vec![witness_public()], require_witness: true, ..e.trust() };
+    let sign = |_, b: &mut Value| b["witness"] = countersign(&b["epoch"], WITNESS, |_| {});
+    let r = verify_pack(&with_epochs(&e.pack(), sign), &strict);
+    assert!(!r.ok() && r.render().contains("(--require-witness)"), "{}", r.render());
 }

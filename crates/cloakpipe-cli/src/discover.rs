@@ -3,7 +3,7 @@
 //!
 //! It reads the documented configuration files of Claude Code, Cursor,
 //! VS Code and Codex and changes none of them. A server is described by its
-//! name, its transport, the program's base name or the URL's host, and the
+//! name (unless that looks private), its transport, the program's base name or the URL's host, and the
 //! names of the credential variables it uses: never arguments, paths,
 //! queries or values. With `--report` the same inventory is uploaded.
 //!
@@ -74,7 +74,7 @@ fn discover(a: &DiscoverArgs) -> Res<i32> {
     let files: Vec<Found> = sources(&dirs).into_iter().map(read_source).collect();
     let inventory = Inventory {
         kind: INVENTORY_KIND,
-        machine,
+        machine: show(&machine),
         generated_at: rfc3339(chrono::Utc::now()),
         // The same entry in two files says nothing more.
         servers: files.iter().flat_map(|f| f.servers.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect(),
@@ -207,10 +207,12 @@ struct Found {
     missing: bool,
     /// What could not be read. Never quotes the file.
     problems: Vec<String>,
+    /// Servers whose name is not repeated.
+    redacted: usize,
 }
 
 fn read_source(s: Source) -> Found {
-    let mut found = Found { path: s.path.clone(), servers: Vec::new(), missing: false, problems: Vec::new() };
+    let mut found = Found { path: s.path.clone(), servers: Vec::new(), missing: false, problems: Vec::new(), redacted: 0 };
     let text = match std::fs::read_to_string(&s.path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -251,17 +253,24 @@ fn servers_in(s: &Source, scope: &'static str, map: Option<&Value>, found: &mut 
         Some(_) => return found.problems.push(format!("malformed: {} is not a table of servers", s.member)),
     };
     for (name, cfg) in map {
+        let name = if is_plain_name(name) {
+            name.clone()
+        } else {
+            // Numbered, so that two of them stay two.
+            found.redacted += 1;
+            format!("redacted-{}", found.redacted)
+        };
         match describe(cfg) {
             Some((transport, target)) => found.servers.push(Server {
                 client: s.client,
                 scope,
-                name: name.clone(),
+                name,
                 transport,
                 target,
                 gated: is_gated(cfg),
                 credential_env: credential_env(cfg),
             }),
-            None => found.problems.push(format!("server {:?} has no command or url", show(name))),
+            None => found.problems.push(format!("server \"{name}\" has no command or url")),
         }
     }
 }
@@ -354,18 +363,45 @@ fn host(url: &str) -> Option<String> {
     host.chars().all(|c| c.is_ascii_alphanumeric() || ".-_[]:".contains(c)).then(|| host.to_string())
 }
 
-/// The base name of the program a command starts. Only the first word is
-/// looked at: some configurations put a whole command line there.
+/// The base name of the program a command starts. A command is a path or,
+/// in some configurations, a whole command line. With both a space and a
+/// separator the two cannot be told apart, and a piece of a path could pass
+/// for the program: `None`.
 fn program(command: &str) -> Option<String> {
+    let command = command.trim();
+    if command.contains(char::is_whitespace) && command.contains(['/', '\\']) {
+        return None;
+    }
     let name = command.split_whitespace().next()?.rsplit(['/', '\\']).next()?;
     let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-+".contains(c));
-    (plain && secrets(name).is_empty()).then(|| name.to_string())
+    (plain && !is_credential(name)).then(|| name.to_string())
+}
+
+/// Text that is a credential by its format, or has a word that is long and
+/// mixes letters and digits as only generated ones do.
+fn is_credential(text: &str) -> bool {
+    let generated = |w: &str| w.len() >= 20 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(|c| c.is_ascii_alphabetic());
+    !secrets(text).is_empty() || text.split(|c: char| !c.is_ascii_alphanumeric()).any(generated)
+}
+
+/// Whether a server's name can be repeated. Names are free text, and people
+/// use URLs with credentials in them, or paste a key: only what looks like a
+/// plain name or a registry one (`@scope/name`) passes.
+fn is_plain_name(name: &str) -> bool {
+    let rest = name.strip_prefix('@').unwrap_or(name);
+    let chars = rest.chars().all(|c| c.is_alphanumeric() || " ._-+()/".contains(c));
+    chars && !rest.starts_with(['/', '.']) && rest.matches('/').count() <= 1 && name.chars().count() <= 100 && !is_credential(name)
 }
 
 /// Whether the entry starts `cloakpipe mcp-proxy` with a manifest (directly,
 /// or through a launcher such as `docker run` or `npx`). A gate reached by
-/// URL cannot be told from any other server, and counts as not gated.
+/// URL cannot be told from any other server, and counts as not gated; so does
+/// an entry with a URL and a command, as the client may use either.
 fn is_gated(cfg: &Value) -> bool {
+    let stdio = matches!(cfg.get("type").map(Value::as_str), None | Some(Some("stdio" | "local")));
+    if !stdio || cfg.get("url").is_some_and(|u| !u.is_null()) {
+        return false;
+    }
     let command = cfg.get("command").and_then(Value::as_str).unwrap_or_default();
     let args = cfg.get("args").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     let mut words = command.split_whitespace().chain(args);
@@ -412,10 +448,11 @@ fn references<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 
 // ── The table ───────────────────────────────────────────────────────────
 
-/// Text from a configuration file, safe on a terminal: a cloned project's
-/// file is not the user's own.
+/// Text safe to display: no control characters (C0, C1), and none that
+/// reorder the text around them.
 fn show(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+    let bidi = |c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    s.chars().map(|c| if c.is_control() || bidi(c) { '?' } else { c }).collect()
 }
 
 fn render(files: &[Found]) -> String {
@@ -433,7 +470,7 @@ fn render(files: &[Found]) -> String {
                 if s.gated { "gated" } else { "NOT GATED" }.to_string(),
                 s.client.to_string(),
                 s.scope.to_string(),
-                show(&s.name),
+                s.name.clone(),
                 s.transport.to_string(),
                 s.target.clone(),
                 if s.credential_env.is_empty() { "-".to_string() } else { s.credential_env.join(",") },
@@ -539,7 +576,8 @@ mod tests {
     #[test]
     fn a_target_is_a_base_name_or_a_host() {
         let t = |v: Value| describe(&v).map(|(_, t)| t);
-        assert_eq!(t(json!({ "command": "/usr/local/bin/npx -y x --token s3cret" })).unwrap(), "npx");
+        assert_eq!(t(json!({ "command": "npx -y x --token s3cret" })).unwrap(), "npx");
+        assert_eq!(t(json!({ "command": "/usr/local/bin/npx" })).unwrap(), "npx");
         assert_eq!(t(json!({ "command": "C:\\bin\\node.exe" })).unwrap(), "node.exe");
         assert_eq!(t(json!({ "command": "API_KEY=s3cret npx" })).unwrap(), UNKNOWN);
         assert_eq!(t(json!({ "url": "https://me:pw@host.example.com:8443/p?key=s3cret" })).unwrap(), "host.example.com");
@@ -547,6 +585,27 @@ mod tests {
         assert_eq!(t(json!({ "url": "unix:///tmp/server.sock" })).unwrap(), UNKNOWN);
         assert_eq!(t(json!({ "type": "stdio", "command": "uvx", "url": "https://x" })).unwrap(), "uvx");
         assert_eq!(t(json!({ "args": [] })), None);
+    }
+
+    #[test]
+    fn a_path_with_spaces_leaks_no_part_of_itself() {
+        for command in ["C:\\Users\\Jane Doe\\srv.exe", "/home/u/Acme Secret/run", "Acme Secret/run", "npx -y /home/u/Acme", "/usr/bin/npx @acme/pkg"] {
+            assert_eq!(program(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_url_is_never_gated_by_a_command() {
+        let args = json!(["mcp-proxy", "--manifest", "m.yaml"]);
+        for (key, value) in [("url", json!("https://x.example/mcp")), ("url", json!("")), ("type", json!("http")), ("type", json!("sse"))] {
+            let mut cfg = json!({ "command": "cloakpipe", "args": args });
+            assert!(is_gated(&cfg));
+            cfg[key] = value;
+            assert!(!is_gated(&cfg), "{cfg}");
+        }
+        // Named, but only as part of a type that is stdio all the same.
+        assert!(!is_gated(&json!({ "type": "stdio", "url": "https://x", "command": "cloakpipe", "args": args })));
+        assert!(is_gated(&json!({ "type": "local", "command": "cloakpipe", "args": args })));
     }
 
     #[test]
