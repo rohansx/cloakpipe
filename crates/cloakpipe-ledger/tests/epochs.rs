@@ -340,12 +340,12 @@ fn a_failing_witness_is_asked_again_later_and_later() {
         let events = sched.tick(t + Duration::from_secs(secs)).unwrap();
         (asked.lock().unwrap().len() > before, events)
     };
-    assert!(matches!(&asked_at(0).1[..], [AnchorEvent::Sealed { .. }, AnchorEvent::Failed { kind: "witness", .. }]));
+    assert!(matches!(&asked_at(0).1[..], [AnchorEvent::Sealed { .. }, AnchorEvent::WitnessFailed { .. }]));
     assert!(!asked_at(29).0);
     assert!(asked_at(30).0, "after 30 s");
     assert!(!asked_at(89).0);
     let (_, events) = asked_at(90);
-    assert!(matches!(&events[..], [AnchorEvent::Failed { error, .. }] if error.contains("does not countersign")), "{events:?}");
+    assert!(matches!(&events[..], [AnchorEvent::WitnessFailed { error, .. }] if error.contains("does not countersign")), "{events:?}");
     assert_eq!(s.epochs().unwrap()[0].witness, None);
     assert!(!asked_at(209).0);
     assert!(matches!(asked_at(210).1[..], [AnchorEvent::Witnessed { epoch: 0, .. }]));

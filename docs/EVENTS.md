@@ -26,7 +26,7 @@ changes it.
 | `shadow.finding` | shadow mode forwarded a call that enforce mode would have refused |
 | `side_effect.replayed` | a retry of a completed side effect was answered from the operations store |
 | `side_effect.unknown` | a forwarded side effect never got its reply: reconcile it |
-| `anchor.failed` | anchoring a ledger epoch failed (`reason` is `rfc3161`, `rekor` or `witness`), or the ledger witness refused it as contradicting its record (`witness_conflict`: [investigate](ANCHORING.md#a-witness)) |
+| `anchor.failed` | anchoring a ledger epoch failed (`reason` is `rfc3161` or `rekor`), or the ledger witness refused it as contradicting its record (`witness_conflict`: [investigate](ANCHORING.md#a-witness)) |
 | `tool.drift` | an upstream tool no longer matches its pin in the tools lock, or changed during the session (`reason` is `tool_drift`): once when the gate finds it, then with each refused call |
 
 An expired approval receipt is a `decision.deny` with reason

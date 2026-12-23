@@ -148,9 +148,9 @@ pub fn endpoint(flag: &str, base: &str, suffix: &str) -> Res<reqwest::Url> {
 }
 
 /// `anchor.failed`: anchoring an epoch of the ledger failed (`reason` is
-/// the anchor kind, `rfc3161` or `rekor`, or `witness`), or the witness
-/// refused it (`witness_conflict`). `ledger_seq` is the epoch's last entry.
-/// The error text is not in the event: stderr has it.
+/// the anchor kind, `rfc3161` or `rekor`), or the witness refused it
+/// (`witness_conflict`). `ledger_seq` is the epoch's last entry. The error
+/// text is not in the event: stderr has it.
 pub fn anchor_failed(release: &ReleaseInfo, kind: &str, last_seq: u64) -> GateEvent {
     let mut e = GateEvent::new(EventKind::AnchorFailed, kind, None, None, release.policy_digest.as_deref());
     e.release = Some(release.name.clone());

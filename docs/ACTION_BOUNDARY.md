@@ -695,4 +695,4 @@ only with `--require-anchors`. Any failure or gap exits 1.
 
 With `--witness URL` another party countersigns each epoch, so that the
 operator cannot replace the ledger with a rewritten one unnoticed; `verify
---witness-key FILE` checks it ([ANCHORING.md](ANCHORING.md#a-witness)).
+--witness-key FILE` checks it, apart from the anchors ([ANCHORING.md](ANCHORING.md#a-witness)).

@@ -37,8 +37,10 @@
 //! - **witness**, with [`PackTrust::witness_keys`]: each countersignature
 //!   ([`crate::witness`]) verifies under one of the keys and states this
 //!   epoch's number, digests, entry count and signer; the times are held
-//!   against it as against an anchor, and an epoch with no other anchor
-//!   counts as anchored by it. An epoch the witness refused fails always.
+//!   against it as against an anchor. It is not an anchor: an epoch with a
+//!   valid one and no anchor is listed as such, and fails with
+//!   [`PackTrust::require_anchors`]. An epoch the witness refused fails
+//!   always.
 //! - **gaps**: a missing epoch number, entries no epoch covers before or
 //!   between epochs, an epoch without any anchor. Entries after the last
 //!   epoch are reported as the unanchored tail; they fail only with
@@ -73,7 +75,8 @@ pub struct PackTrust {
     pub rekor_key: Option<RekorKey>,
     /// How far an entry or seal time may run ahead of an anchor's time.
     pub clock_skew_secs: i64,
-    /// Fail when entries after the last epoch are not anchored.
+    /// Fail when entries after the last epoch are not anchored, or an epoch
+    /// is only countersigned by the witness.
     pub require_anchors: bool,
     /// The witness's public keys. Empty: countersignatures are counted, not
     /// checked.
@@ -135,6 +138,8 @@ pub struct PackReport {
     /// Epochs without a countersignature; `None` when no witness key was
     /// given to check them with.
     pub unwitnessed: Option<Vec<u64>>,
+    /// Epochs with a valid countersignature and no anchor.
+    pub witness_only: Vec<u64>,
     pub require_witness: bool,
 }
 
@@ -144,7 +149,7 @@ impl PackReport {
         self.failures.is_empty()
             && self.gaps.is_empty()
             && self.entries_error.is_none()
-            && !(self.require_anchors && self.unanchored_tail.is_some())
+            && !(self.require_anchors && (self.unanchored_tail.is_some() || !self.witness_only.is_empty()))
             && !self.witness_missing()
     }
 
@@ -157,12 +162,9 @@ impl PackReport {
     fn witness_line(&self) -> String {
         match &self.unwitnessed {
             None if self.witness_total == 0 => String::new(),
-            None => format!("witness: {} epoch(s) countersigned, not checked (--witness-key)\n", self.witness_total),
-            Some(without) => {
-                let list: Vec<String> = without.iter().map(u64::to_string).collect();
-                let without = if list.is_empty() { String::new() } else { format!(", without one: epoch {}", list.join(", ")) };
-                format!("witness: {}/{} epochs countersigned{without}\n", self.witnessed, self.epochs)
-            }
+            None => format!("witnessed: {} epoch(s) carry a countersignature, not checked (--witness-key)\n", self.witness_total),
+            Some(without) if without.is_empty() => format!("witnessed: {}/{} epochs\n", self.witnessed, self.epochs),
+            Some(without) => format!("witnessed: {}/{} epochs, not epoch {}\n", self.witnessed, self.epochs, numbers(without)),
         }
     }
 
@@ -213,6 +215,9 @@ impl PackReport {
         if let Some((a, b)) = self.unanchored_tail {
             out.push_str(&format!("unanchored: seq {a}..{b} (after the last epoch)\n"));
         }
+        if !self.witness_only.is_empty() {
+            out.push_str(&format!("not anchored: epoch {} (witnessed only)\n", numbers(&self.witness_only)));
+        }
         out.push_str(&format!(
             "denials: {}, approvals: {} required, {} granted, unknown side effects: {}, reconciled: {}\n",
             self.denials, self.approvals_required, self.approvals_granted, self.unknown_side_effects, self.reconciled
@@ -226,12 +231,19 @@ impl PackReport {
         if self.require_anchors && self.unanchored_tail.is_some() {
             out.push_str("FAIL: entries after the last epoch are not anchored (--require-anchors)\n");
         }
+        if self.require_anchors && !self.witness_only.is_empty() {
+            out.push_str("FAIL: an epoch has no RFC 3161 or Rekor anchor (--require-anchors)\n");
+        }
         if self.witness_missing() {
             out.push_str("FAIL: not every epoch is countersigned by the witness (--require-witness)\n");
         }
         out.push_str(if self.ok() { "result: OK\n" } else { "result: FAIL\n" });
         out
     }
+}
+
+fn numbers(epochs: &[u64]) -> String {
+    epochs.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
 }
 
 /// `pack_hash` of a pack manifest given as JSON.
@@ -635,7 +647,7 @@ fn check_anchors(
         }
     }
     if anchors.is_empty() && witnessed {
-        // The countersignature dates the epoch as an anchor would.
+        r.witness_only.push(n);
     } else if anchors.is_empty() {
         r.gaps.push(format!("epoch {n} is not anchored"));
     } else if verified == 0 {
@@ -670,12 +682,14 @@ fn check_witness(n: u64, body: &Value, head: &Head, by_seq: &BTreeMap<u64, &Valu
     }
 }
 
-/// Nothing in an epoch may be stamped later than its anchor `(time, kind)`.
+/// Nothing in an epoch may be stamped later than its anchor or
+/// countersignature `(time, kind)`.
 fn check_times(n: u64, head: &Head, (at, kind): (i64, &str), by_seq: &BTreeMap<u64, &Value>, skew: i64, failures: &mut Vec<String>) {
     let late = |t: i64| t > at.saturating_add(skew);
+    let what = if kind == "witness" { "countersignature" } else { "anchor" };
     if late(head.sealed_at) {
         failures.push(format!(
-            "epoch {n}: sealed at {} after its anchor ({kind} at {})",
+            "epoch {n}: sealed at {} after its {what} ({kind} at {})",
             rfc3339_from_unix(head.sealed_at),
             rfc3339_from_unix(at)
         ));
@@ -685,7 +699,7 @@ fn check_times(n: u64, head: &Head, (at, kind): (i64, &str), by_seq: &BTreeMap<u
         match ts {
             Some(t) if late(t) => {
                 failures.push(format!(
-                    "epoch {n}: entry {q} is stamped {} after its anchor ({kind} at {})",
+                    "epoch {n}: entry {q} is stamped {} after its {what} ({kind} at {})",
                     rfc3339_from_unix(t),
                     rfc3339_from_unix(at)
                 ));

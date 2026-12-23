@@ -96,11 +96,12 @@ cloakpipe mcp-proxy --manifest release.yaml --upstream "…" \
 - The countersignature is stored with the epoch and exported with it. The
   gate checks that it is about this epoch; the auditor checks the signature.
 - This runs on the anchoring thread. A witness that is slow or down never
-  delays or changes a decision. It prints `anchor.failed … anchor=witness`
-  and is asked again after 30 seconds, then after twice as long each time up
+  delays or changes a decision. The gate logs `witness.failed`, raises no
+  event, and asks again after 30 seconds, then after twice as long each time up
   to an hour, and by later runs. A server that answers 404 does not witness:
   the gate says so once and stops asking until it is restarted.
-- **`ERROR: witness.conflict`** (HTTP 409) means the witness has
+- **`ERROR: witness.conflict`** (HTTP 409 with `"error": "witness_conflict"`;
+  any other 409 is retried like an outage) means the witness has
   countersigned a different history of this ledger. The ledger was rewritten
   or restored from an old copy, or another gate uses its key. The gate keeps
   deciding. It raises an `anchor.failed` event with reason
@@ -113,16 +114,19 @@ operator:
 ```bash
 curl -fsS https://api.example.com/.well-known/cloakpipe-witness.json -o witness.json
 cloakpipe verify audit-pack.tar --key <gate public key> --witness-key witness.json
-# witness: 41/42 epochs countersigned, without one: epoch 41
+# witnessed: 41/42 epochs, not epoch 41
 ```
 
 `--witness-key` takes that list or a `release keygen` key file, and can be
 repeated. A countersignature that does not verify, or is about something
 else, fails. An epoch without one is listed, and fails with
-`--require-witness`. Entries after the last epoch are not witnessed yet;
-`--require-anchors` fails those. An epoch with a valid countersignature and
-no other anchor is not a gap. Without `--witness-key`, countersignatures are
-counted and not checked.
+`--require-witness`. Entries after the last epoch are not witnessed yet, and
+are listed as `unanchored`.
+
+A countersignature is not an anchor. An epoch with a valid one and no RFC
+3161 or Rekor anchor is listed as `not anchored: epoch <n> (witnessed
+only)`, and fails with `--require-anchors`. Without `--witness-key`,
+countersignatures are counted and not checked, and such an epoch is a gap.
 
 In the pack, `anchors/epoch-<n>.json` gains `witness`, a DSSE envelope, or
 `witness_conflict`, the time of the refusal. The envelope's payload is:

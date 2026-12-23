@@ -17,6 +17,8 @@ use std::time::Duration;
 
 /// The `type` of a witness request.
 pub const WITNESS_REQUEST: &str = "cloakpipe.witness-request/v1";
+/// The `error` of a 409 that refuses an epoch.
+const CONFLICT: &str = "witness_conflict";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// The largest countersignature read.
 const MAX_REPLY: u64 = 64 << 10;
@@ -48,14 +50,16 @@ fn ask(http: &reqwest::blocking::Client, url: &str, secret: &[u8], head: &EpochH
         .send()
         // The error's kind only: it may name the URL.
         .map_err(|e| if e.is_timeout() { "timed out" } else { "connection failed" }.to_string())?;
-    match reply.status().as_u16() {
-        200 => {
-            let mut bytes = Vec::new();
-            reply.take(MAX_REPLY).read_to_end(&mut bytes).map_err(|_| "the reply could not be read")?;
-            serde_json::from_slice(&bytes).map(WitnessReply::Signed).map_err(|_| "the reply is not JSON".to_string())
-        }
+    let status = reply.status().as_u16();
+    let mut bytes = Vec::new();
+    let read = reply.take(MAX_REPLY).read_to_end(&mut bytes);
+    let json = || -> Option<Value> { serde_json::from_slice(&bytes).ok().filter(|_| read.is_ok()) };
+    match status {
+        200 => json().map(WitnessReply::Signed).ok_or_else(|| "the reply is not JSON".to_string()),
         404 => Ok(WitnessReply::Unsupported),
-        409 => Ok(WitnessReply::Conflict),
+        // A conflict is on record for good, so only the witness saying so
+        // counts, not a 409 from a proxy or about something else.
+        409 if json().is_some_and(|v| v["error"] == CONFLICT) => Ok(WitnessReply::Conflict),
         status => Err(format!("HTTP {status}")),
     }
 }

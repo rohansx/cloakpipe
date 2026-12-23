@@ -359,11 +359,11 @@ fn countersignatures_are_checked_with_the_witness_key() {
     let strict = PackTrust { require_witness: true, ..trust.clone() };
     let all = with_epochs(&plain, |_, b| b["witness"] = countersign(&b["epoch"], WITNESS, |_| {}));
     let r = verify_pack(&all, &strict);
-    assert!(r.ok() && r.render().contains("witness: 2/2 epochs countersigned\n"), "{}", r.render());
+    assert!(r.ok() && r.render().contains("witnessed: 2/2 epochs\n"), "{}", r.render());
 
     // Without the key the verdict is what it was, and the report says so.
     let r = verify_pack(&all, &e.trust());
-    assert!(r.ok() && r.render().contains("2 epoch(s) countersigned, not checked"), "{}", r.render());
+    assert!(r.ok() && r.render().contains("witnessed: 2 epoch(s) carry a countersignature, not checked"), "{}", r.render());
     assert!(!verify_pack(&plain, &e.trust()).render().contains("witness"));
 
     // An epoch without one is named, and fails only when one is required.
@@ -373,7 +373,7 @@ fn countersignatures_are_checked_with_the_witness_key() {
         }
     });
     let r = verify_pack(&one, &trust);
-    assert!(r.ok() && r.render().contains("witness: 1/2 epochs countersigned, without one: epoch 1\n"), "{}", r.render());
+    assert!(r.ok() && r.render().contains("witnessed: 1/2 epochs, not epoch 1\n"), "{}", r.render());
     let r = verify_pack(&one, &strict);
     assert!(!r.ok() && r.render().contains("(--require-witness)"), "{}", r.render());
 }
@@ -394,7 +394,7 @@ fn a_countersignature_must_be_the_witness_own_and_of_this_epoch() {
     check("entries is not this epoch's", WITNESS, &|s| s["entries"] = 1.into());
     check("ledger_key_id is not this epoch's", WITNESS, &|s| s["ledger_key_id"] = "ed25519:0".into());
     check("not a cloakpipe.witness/v1", WITNESS, &|s| s["type"] = "other".into());
-    check("after its anchor (witness at 2020-01-01", WITNESS, &|s| s["witnessed_at"] = "2020-01-01T00:00:00Z".into());
+    check("after its countersignature (witness at 2020-01-01", WITNESS, &|s| s["witnessed_at"] = "2020-01-01T00:00:00Z".into());
     // Not an envelope at all.
     let r = verify_pack(&with_epochs(&e.pack(), |_, b| b["witness"] = "x".into()), &trust);
     assert!(!r.ok(), "{}", r.render());
@@ -412,15 +412,25 @@ fn an_epoch_the_witness_refused_fails_without_its_key_too() {
 }
 
 #[test]
-fn a_countersignature_dates_an_epoch_without_other_anchors() {
-    let e = honest();
-    let pack = with_epochs(&e.pack(), |_, b| {
-        b["anchors"] = serde_json::json!([]);
-        b["witness"] = countersign(&b["epoch"], WITNESS, |_| {});
-    });
-    let r = verify_pack(&pack, &PackTrust { witness_keys: vec![witness_public()], ..e.trust() });
-    assert!(r.ok(), "{}", r.render());
-    let r = verify_pack(&pack, &e.trust());
+fn a_countersignature_is_not_an_anchor() {
+    // No unanchored tail: --require-anchors would fail that by itself.
+    let mut e = env();
+    e.append(call(Decision::Allow, "ok"));
+    e.epoch();
+    let no_anchor = |b: &mut Value| b["anchors"] = serde_json::json!([]);
+    let sign = |b: &mut Value| b["witness"] = countersign(&b["epoch"], WITNESS, |_| {});
+    let witnessed_only = with_epochs(&e.pack(), |_, b| (no_anchor(b), sign(b)).0);
+    let both = with_epochs(&e.pack(), |_, b| sign(b));
+    let trust = PackTrust { witness_keys: vec![witness_public()], require_witness: true, ..e.trust() };
+    let strict = PackTrust { require_anchors: true, ..trust.clone() };
+    let r = verify_pack(&witnessed_only, &trust);
+    assert!(r.ok() && r.render().contains("not anchored: epoch 0 (witnessed only)\n"), "{}", r.render());
+    let r = verify_pack(&witnessed_only, &strict);
+    assert!(!r.ok() && r.render().contains("no RFC 3161 or Rekor anchor (--require-anchors)"), "{}", r.render());
+    let r = verify_pack(&both, &strict);
+    assert!(r.ok() && r.render().contains("witnessed: 1/1 epochs\n"), "{}", r.render());
+    // Without the witness key it is the gap it always was.
+    let r = verify_pack(&witnessed_only, &e.trust());
     assert!(!r.ok() && r.render().contains("epoch 0 is not anchored"), "{}", r.render());
 }
 

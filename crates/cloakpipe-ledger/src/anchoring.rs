@@ -12,9 +12,9 @@
 //!
 //! With a witness ([`Anchorer::with_witness`]) the same thread also has each
 //! epoch countersigned by another party, after its anchors. A witness that
-//! fails is asked again later and later (up to [`WITNESS_MAX_RETRY`]); one
-//! that refuses an epoch as contradicting its own record is reported as
-//! `witness.conflict`, and that is stored with the epoch.
+//! fails is logged and asked again later and later (up to
+//! [`WITNESS_MAX_RETRY`]); one that refuses an epoch as contradicting its own
+//! record is reported as `witness.conflict`, and that is stored with the epoch.
 
 use cloakpipe_anchor::anchor::rekor::RekorClient;
 use cloakpipe_anchor::anchor::rfc3161::TsaClient;
@@ -130,9 +130,11 @@ pub struct AnchorPolicy {
 pub enum AnchorEvent {
     Sealed { epoch: u64, first_seq: u64, last_seq: u64 },
     Anchored { epoch: u64, first_seq: u64, last_seq: u64, kinds: Vec<&'static str> },
-    /// `kind`: the anchor kind, or `witness`.
     Failed { epoch: u64, first_seq: u64, last_seq: u64, kind: &'static str, error: String },
     Witnessed { epoch: u64, first_seq: u64, last_seq: u64 },
+    /// The witness gave no usable answer; it is asked again. Not a
+    /// [`Self::Failed`]: an outage is no reason to page anyone.
+    WitnessFailed { epoch: u64, first_seq: u64, last_seq: u64, error: String },
     /// The witness holds a countersignature this epoch contradicts: the
     /// ledger was rewritten, restored from an old copy, or its key is used
     /// by another gate.
@@ -156,6 +158,9 @@ impl fmt::Display for AnchorEvent {
             }
             AnchorEvent::Witnessed { epoch, first_seq, last_seq } => {
                 write!(f, "witness.ok epoch={epoch} seq={first_seq}..{last_seq}")
+            }
+            AnchorEvent::WitnessFailed { epoch, first_seq, last_seq, error } => {
+                write!(f, "witness.failed epoch={epoch} seq={first_seq}..{last_seq} error={error} (asked again later)")
             }
             AnchorEvent::WitnessConflict { epoch, first_seq, last_seq } => {
                 write!(
@@ -316,7 +321,7 @@ impl AnchorScheduler {
                 WitnessReply::Failed(error) => {
                     pause = Some(self.policy.retry.saturating_mul(1 << self.witness_failures.min(16)).min(WITNESS_MAX_RETRY));
                     self.witness_failures += 1;
-                    events.push(AnchorEvent::Failed { epoch, first_seq, last_seq, kind: "witness", error });
+                    events.push(AnchorEvent::WitnessFailed { epoch, first_seq, last_seq, error });
                     break;
                 }
             }

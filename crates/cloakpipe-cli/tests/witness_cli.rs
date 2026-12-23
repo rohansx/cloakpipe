@@ -22,21 +22,24 @@ const WITNESS: [u8; 32] = [42; 32];
 /// A request the witness got: path, signature header, body.
 type Seen = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 
-/// A witness answering `POST` with `status` (200: a countersignature).
-fn witness(status: u16) -> (String, Seen) {
+const CONFLICT: &str = r#"{"error":"witness_conflict","message":"no"}"#;
+
+/// A witness answering `POST` with `status` (200: a countersignature, else
+/// `body`).
+fn witness(status: u16, body: &'static str) -> (String, Seen) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1/gates/g1", listener.local_addr().unwrap());
     let seen: Seen = Arc::default();
     let log = seen.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            answer(stream, status, &log);
+            answer(stream, status, body, &log);
         }
     });
     (base, seen)
 }
 
-fn answer(mut stream: std::net::TcpStream, status: u16, log: &Seen) {
+fn answer(mut stream: std::net::TcpStream, status: u16, refusal: &str, log: &Seen) {
     let mut r = BufReader::new(stream.try_clone().unwrap());
     let mut head = String::new();
     while r.read_line(&mut head).unwrap_or(0) > 2 {}
@@ -44,7 +47,7 @@ fn answer(mut stream: std::net::TcpStream, status: u16, log: &Seen) {
     let mut body = vec![0; header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)];
     r.read_exact(&mut body).unwrap();
     let path = head.split(' ').nth(1).unwrap_or_default().to_string();
-    let reply = if status == 200 { countersign(&body) } else { "{}".to_string() };
+    let reply = if status == 200 { countersign(&body) } else { refusal.to_string() };
     log.lock().unwrap().push((path, header("cloakpipe-signature").unwrap_or_default(), body));
     let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
 }
@@ -101,7 +104,7 @@ fn export(dir: &Path) -> (Value, String) {
 fn epochs_are_countersigned_exported_and_verified() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let (url, seen) = witness(200);
+    let (url, seen) = witness(200, "");
     let (code, out, err) = proxy(d, &["--witness", &url, "--webhook-secret-file", "secret"]);
     assert_eq!((code, decisions(&out)), (0, vec![true, true, false]), "{err}");
     assert!(err.contains("witness.ok epoch=0") && !err.contains("anchor.failed"), "{err}");
@@ -122,7 +125,7 @@ fn epochs_are_countersigned_exported_and_verified() {
     std::fs::write(d.join("witness.json"), json!({ "keys": [{ "key_id": "k", "public_key": public, "status": "active" }] }).to_string()).unwrap();
     let (code, out, err) = run(d, &["verify", "pack.tar", "--witness-key", "witness.json", "--require-witness"], "");
     assert_eq!(code, 0, "{out}{err}");
-    assert!(out.contains("epochs countersigned\n") && out.contains("result: OK"), "{out}");
+    assert!(out.contains("epochs\n") && out.contains("not anchored: epoch 0") && out.contains("result: OK"), "{out}");
     // Another key: refused.
     std::fs::write(d.join("other.json"), json!({ "publicKey": "11".repeat(32) }).to_string()).unwrap();
     let (code, out, _) = run(d, &["verify", "pack.tar", "--witness-key", "other.json"], "");
@@ -139,7 +142,7 @@ fn timestamp(signature: &str) -> i64 {
 fn a_conflict_is_loud_and_stays_on_record() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
-    let (url, _) = witness(409);
+    let (url, _) = witness(409, CONFLICT);
     let (code, out, err) = proxy(d, &["--witness", &url, "--webhook-secret-file", "secret", "--events-log", "events.jsonl"]);
     assert_eq!((code, decisions(&out)), (0, vec![true, true, false]), "{err}");
     assert!(err.contains("ERROR: witness.conflict epoch=0"), "{err}");
@@ -159,15 +162,28 @@ fn a_witness_that_does_not_answer_changes_no_decision() {
     // Accepts connections and never replies.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let silent = (format!("http://{}", silent.local_addr().unwrap()), silent);
-    for (url, says) in [(silent.0.clone(), "anchor=witness error=timed out"), (witness(503).0, "anchor=witness error=HTTP 503"), (witness(404).0, "witness.unsupported")] {
+    for (url, says) in [
+        (silent.0.clone(), "error=timed out"),
+        (witness(503, CONFLICT).0, "error=HTTP 503"),
+        // Not the witness's refusal: retried, never recorded as one.
+        (witness(409, "<h1>Conflict</h1>").0, "error=HTTP 409"),
+        (witness(409, r#"{"error":"replayed"}"#).0, "error=HTTP 409"),
+        (witness(404, "").0, "witness.unsupported"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let started = Instant::now();
-        let (code, out, err) = proxy(dir.path(), &["--witness", &url, "--webhook-secret-file", "secret"]);
+        let (code, out, err) = proxy(dir.path(), &["--witness", &url, "--webhook-secret-file", "secret", "--events-log", "events.jsonl"]);
         assert_eq!((code, decisions(&out)), (0, vec![true, true, false]), "{err}");
         assert!(err.contains(says), "{says}: {err}");
+        // Logged only: no event, so nobody is paged.
+        let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        assert!(events.contains("decision.deny") && !events.contains("anchor.failed"), "{events}");
+        assert!(!err.contains("anchor.failed") && !err.contains("witness.conflict"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(20), "the exit is bounded");
         let (summary, _) = export(dir.path());
         assert!(summary["entries"].as_u64() >= Some(3) && summary.get("witness_conflicts").is_none(), "{summary}");
+        let (_, out, _) = run(dir.path(), &["verify", "pack.tar"], "");
+        assert!(!out.contains("the witness refused"), "{out}");
     }
 }
 

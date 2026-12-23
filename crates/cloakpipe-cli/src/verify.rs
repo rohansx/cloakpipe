@@ -32,7 +32,8 @@ pub struct VerifyArgs {
     /// How far an entry's time may run ahead of its anchor's
     #[arg(long = "clock-skew-secs", default_value_t = 60)]
     pub clock_skew_secs: i64,
-    /// Also fail when entries after the last epoch are not anchored yet
+    /// Also fail when entries after the last epoch are not anchored yet, or
+    /// an epoch is witnessed but has no RFC 3161 or Rekor anchor
     #[arg(long = "require-anchors")]
     pub require_anchors: bool,
     /// Public key(s) of the ledger witness (repeatable): the list it

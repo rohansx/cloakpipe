@@ -36,7 +36,8 @@ may contain breaking changes; these are marked **Breaking**.
   digests and counts only, and never delays a decision. A witness that holds a
   different history is reported as `witness.conflict`, recorded and exported.
   `cloakpipe verify --witness-key FILE [--require-witness]` checks the
-  countersignatures. Without the flag, ledgers and exports are unchanged
+  countersignatures, separately from the anchors: `--require-anchors` still
+  means RFC 3161 or Rekor. Without the flag, ledgers and exports are unchanged
   ([docs/ANCHORING.md](docs/ANCHORING.md#a-witness)).
 
 ### Changed
