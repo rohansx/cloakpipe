@@ -92,7 +92,8 @@ impl Quorum {
 
 const KEYID_PREFIX: &str = "ed25519:";
 
-fn is_keyid(s: &str) -> bool {
+/// Whether `s` is a key id: `ed25519:` and 16 lowercase hex characters.
+pub fn is_keyid(s: &str) -> bool {
     s.strip_prefix(KEYID_PREFIX).is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 

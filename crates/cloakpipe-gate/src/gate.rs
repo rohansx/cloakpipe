@@ -81,7 +81,7 @@ use cloakpipe_receipt::dsse::{Envelope, TrustedKey};
 use cloakpipe_receipt::dsse::parse_rfc3339;
 use cloakpipe_release::action::{derive_idempotent_operation_id, derive_operation_id, fingerprint, ToolCallFingerprint};
 use cloakpipe_release::contract::{self, ToolContract, ToolRule, ViolationCode};
-use cloakpipe_release::v1::{Limits, Manifest, Quorum};
+use cloakpipe_release::v1::{is_keyid, Limits, Manifest, Quorum};
 use cloakpipe_release::{AgentRelease, Reference, ReleaseHash};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -748,14 +748,19 @@ impl ToolGate {
 
     /// Whether a call that passed its contract needs approval, and the routes:
     /// the manifest's rule or Cedar's `@approval` (either one requires it).
+    ///
+    /// Under a quorum, the key ids among the routes are exactly the keys that
+    /// may sign ([`Quorum::keys`]), and a broker holds approvers to them. A
+    /// Cedar route that is a key id cannot add to those, so it is left out.
     fn approval_needed(&self, rule: &ToolRule, arguments: Option<&Value>, verdict: &PolicyVerdict) -> Option<Vec<String>> {
         let manifest = rule.needs_approval(arguments);
         let mut routes: Vec<String> =
             if manifest { rule.approval.as_ref().map(|a| a.approvers.clone()).unwrap_or_default() } else { Vec::new() };
         match verdict {
             PolicyVerdict::RequireApproval(cedar) => {
+                let quorum = rule.quorum(arguments).is_some();
                 for r in cedar {
-                    if !routes.contains(r) {
+                    if !routes.contains(r) && !(quorum && is_keyid(r)) {
                         routes.push(r.clone());
                     }
                 }

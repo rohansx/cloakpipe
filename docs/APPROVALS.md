@@ -149,9 +149,9 @@ query). A broker should reject a `t` more than five minutes from its clock.
 ```
 
 `required` (an integer, optional) is how many different approver keys must
-sign. It is left out when one receipt by any trusted key is enough. When every
-entry of `approvers` is a key id (`ed25519:<16 hex>`) and `required` is
-present (it may then be 1), only those keys count.
+sign. It is left out when one receipt by any trusted key is enough. When it is
+present (it may be 1) and `approvers` has key ids (`ed25519:<16 hex>`), only
+those keys count; any other entries are routes.
 `ttl_secs` is the tool's `approval.ttl` (900 when it sets none);
 `expires_at` is when the request lapses. `ledger_seq` names the decision
 ledger entry of the refusal (null without a ledger). A broker must store no

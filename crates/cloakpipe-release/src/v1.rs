@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub use crate::rules::{parse_duration, ApprovalRule, Condition, Effect, IdempotencyKey, Quorum};
+pub use crate::rules::{is_keyid, parse_duration, ApprovalRule, Condition, Effect, IdempotencyKey, Quorum};
 
 /// The conventional file name.
 pub const FILE_NAME: &str = "cloakpipe.manifest.yaml";

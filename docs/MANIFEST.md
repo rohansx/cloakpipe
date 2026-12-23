@@ -271,7 +271,8 @@ a manifest that does.
 
 A Cedar permit annotated `@approval("<route>")` can also require approval
 ([POLICY.md](POLICY.md#approval)); either one is enough, and their routes
-are merged.
+are merged. When `from` lists key ids, a Cedar route that is a key id is
+left out: only the manifest's keys may sign.
 
 Receipts are signed with `cloakpipe approve` and checked against the keys
 given with `--approver-key`. How receipts are bound to one exact call, and

@@ -225,6 +225,31 @@ fn an_approval_annotation_requires_a_receipt() {
     assert_eq!(auth.approval.unwrap().operation_id, "op-refund-1");
 }
 
+/// Under a quorum the key ids in a request are the ones that may sign. A
+/// Cedar route cannot add one: the gate would not count its receipt.
+#[test]
+fn a_cedar_route_adds_no_key_to_a_quorum() {
+    let listed = ["ed25519:3f1a9c0b5d2e7a41", "ed25519:77c20e9b1f6d4a83"];
+    let other = "ed25519:b0419d5ce2873f6a";
+    let policy = format!(
+        "{POLICY}\n@id(\"by-key\")\n@approval(\"{other}\")\npermit (principal, action == Action::\"issue_refund\", resource)\nwhen {{ resource.args.amount > 100 }};\n"
+    );
+    let gate = |approvers: String| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("support.cedar"), &policy).unwrap();
+        let m = Manifest::parse_str(&MANIFEST.replace("[\"slack:#finance\"]", &approvers), dir.path()).unwrap();
+        ToolGate::from_manifest(GateMode::Enforce, &m).with_task_context(Some(task())).unwrap().with_policy(Counters::in_memory().unwrap()).unwrap()
+    };
+    let routes = |g: &ToolGate, amount| g.approval_request("issue_refund", Some(&refund(amount))).unwrap().approvers;
+    let by_key = gate(format!("{{ from: [\"{}\", \"{}\"], count: 2 }}", listed[0], listed[1]));
+    assert_eq!(routes(&by_key, 450), [listed[0], listed[1], "slack:#support-leads"]);
+    // Any trusted key may sign for a group: a key id would narrow it.
+    let by_group = gate("{ from: [\"slack:#finance\"], count: 2 }".into());
+    assert_eq!(routes(&by_group, 450), ["slack:#finance", "slack:#support-leads"]);
+    // Where the quorum does not hold, the routes are what they always were.
+    assert!(routes(&by_key, 150).contains(&other.to_string()));
+}
+
 // ── counters ─────────────────────────────────────────────────────────────
 
 #[test]

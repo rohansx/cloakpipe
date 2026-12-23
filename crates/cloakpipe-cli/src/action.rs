@@ -59,7 +59,7 @@ pub struct ApproveArgs {
     #[arg(long, default_value = "15m")]
     pub expires: String,
     /// Operation id the call performs (default: a fresh UUID v4; for a call
-    /// that needs several approvers, the id of the receipts already in --out).
+    /// that needs several approvers, the id of the unfinished round in --out).
     /// Every approver of one call must sign the same one
     #[arg(long = "operation-id")]
     pub operation_id: Option<String>,
@@ -152,7 +152,7 @@ fn approve_inner(a: &ApproveArgs) -> Res<i32> {
     }
     let required = quorum.map_or(1, |q| q.count);
     // The receipts of one approval name one operation: join what is there.
-    let joined = || if required > 1 { pending_operation(&a.out, &fp, &m.digest().to_string(), task_id, now) } else { None };
+    let joined = || if required > 1 { pending_operation(&a.out, &fp, &m.digest().to_string(), task_id, now, required) } else { None };
     let operation_id = operation_id.or_else(joined).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let approval = Approval {
@@ -186,21 +186,36 @@ fn approve_inner(a: &ApproveArgs) -> Res<i32> {
     Ok(EXIT_OK)
 }
 
-/// The operation that receipts already in `out` approve this call as, if one
-/// of them is still valid: the next approver signs the same one. The
-/// signatures are the gate's to check; the ids are all that is read here.
-fn pending_operation(out: &Path, fp: &ToolCallFingerprint, release: &str, task_id: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+/// The operation the next approver joins: that of the latest round of
+/// receipts in `out` for this call, while the round is open. A round with an
+/// expired receipt is over, and so is one that `required` approvers have
+/// signed: its call may have run, and one new signature must not run it again
+/// on receipts left from it. Nor is an older round than the latest joined.
+///
+/// Only the files in `out` tell: a receipt that was deleted, or is somewhere
+/// else, is not seen. The signatures are the gate's to check; nothing read
+/// here is trusted.
+fn pending_operation(
+    out: &Path,
+    fp: &ToolCallFingerprint,
+    release: &str,
+    task_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    required: usize,
+) -> Option<String> {
     let hex = fp.hex();
     let files = std::fs::read_dir(out).ok()?.flatten().map(|e| e.path());
     let ours = files.filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&hex) && n.ends_with(".approval.json")));
-    ours.filter_map(|p| {
-        let (call, a) = read_unverified(&serde_json::from_slice(&std::fs::read(p).ok()?).ok()?)?;
-        let valid = parse_rfc3339(&a.not_after).is_some_and(|t| t > now) && is_valid_operation_id(&a.operation_id);
-        let same = call == hex && a.release == release && a.task_id == task_id;
-        (valid && same).then_some((parse_rfc3339(&a.approved_at)?, a.operation_id))
-    })
-    .max()
-    .map(|(_, id)| id)
+    let receipts: Vec<_> = ours
+        .filter_map(|p| read_unverified(&serde_json::from_slice(&std::fs::read(p).ok()?).ok()?))
+        .filter(|(call, a)| *call == hex && a.release == release && a.task_id == task_id)
+        .filter_map(|(_, a)| Some((parse_rfc3339(&a.approved_at)?, a)))
+        .collect();
+    let latest = receipts.iter().max_by_key(|(at, a)| (*at, &a.operation_id)).map(|(_, a)| a.operation_id.clone())?;
+    let round: Vec<_> = receipts.iter().map(|(_, a)| a).filter(|a| a.operation_id == latest).collect();
+    let unexpired = round.iter().all(|a| parse_rfc3339(&a.not_after).is_some_and(|t| t > now));
+    let signers: std::collections::BTreeSet<&str> = round.iter().map(|a| a.approver.as_str()).collect();
+    (unexpired && signers.len() < required && is_valid_operation_id(&latest)).then_some(latest)
 }
 
 /// Write via a temporary file and rename, so a gate never reads a partial receipt.
