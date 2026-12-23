@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draw the README's pictures: python3 tools/gen_readme_art.py
 
-Writes docs/img/{logo,gate,calls}-{dark,light}.svg. GitHub shows the one
+Writes docs/img/{logo,gate,calls}-{dark,light}.svg and social-preview.svg. GitHub shows the one
 that matches the reader's theme (see the <picture> tags in README.md).
 Shapes are drawn, not typed, so nothing depends on a glyph being in a font.
 """
@@ -115,12 +115,26 @@ def calls(t):
                "and an undeclared export tool are refused, and a 350 refund is held for approval.", b, t)
 
 
+def social(t):
+    """The repository's social preview (GitHub Settings > Social preview), 1280x640:
+    rsvg-convert docs/img/social-preview.svg -o docs/img/social-preview.png"""
+    b = f'<rect width="1280" height="640" fill="{t["bg"]}"/>'
+    b += f'<g transform="translate(96 96) scale(1.1)" fill="{t["ok"]}">{MARK}</g>'
+    b += text(210, 146, "CloakPipe", t["text"], 50, weight=700)
+    b += text(96, 318, "Decide what your AI agents can do.", t["text"], 62, weight=700)
+    b += text(96, 398, "Prove what they did.", t["ok"], 62, weight=700)
+    b += text(96, 500, "The open-source control plane for AI agents", t["dim"], 30)
+    b += text(96, 548, "Self-hosted · MIT · one Rust binary", t["dim"], 26)
+    return svg(1280, 640, "CloakPipe: decide what your AI agents can do, prove what they did.", b, t, frame=False)
+
+
 def demo():
     OUT.mkdir(parents=True, exist_ok=True)
     for name, t in THEMES.items():
         for stem, draw in (("logo", logo), ("gate", gate), ("calls", calls)):
             (OUT / f"{stem}-{name}.svg").write_text(draw(t))
-    print(f"wrote 6 files to {OUT}")
+    (OUT / "social-preview.svg").write_text(social(THEMES["dark"]))
+    print(f"wrote 7 files to {OUT}")
 
 
 if __name__ == "__main__":
