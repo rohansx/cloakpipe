@@ -44,29 +44,37 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   # Static Linux binaries: they run in any sandbox image (`prove --sandbox
-  # docker|e2b --cloakpipe-bin`), whatever its glibc.
+  # docker|e2b --cloakpipe-bin`), whatever its glibc. The macOS ones are for
+  # install.sh, and a failed macOS build does not hold up the release:
+  # install.sh falls back to cargo when a release has no binary for a platform.
   binaries:
-    name: Static binary (${{ matrix.target }})
+    name: Binary (${{ matrix.target }})
     if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ contains(matrix.target, 'apple') }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked -p cloakpipe-cli --target ${{ matrix.target }}
       - name: Package
         run: |
           name=cloakpipe-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir "$name" && cp target/${{ matrix.target }}/release/cloakpipe LICENSE* README.md "$name"/
           tar czf "$name.tar.gz" "$name"
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          # macOS runners have no sha256sum; shasum writes the same "<hash>  <file>" line.
+          if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
