@@ -38,6 +38,10 @@ against rules you write. **Models propose. Rules decide.**
 One Rust binary, local SQLite, no account. No model makes the allow
 decision.
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Terminal recording: four tool calls go through the gate, two are refused, one is held for approval, one is allowed, and the signed ledger verifies offline." width="820">
+</p>
+
 ## Install
 
 ```bash
