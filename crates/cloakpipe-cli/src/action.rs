@@ -8,7 +8,9 @@ use crate::keys::{invalid, now_arg, read, rfc3339, signing_key, usage, Res};
 use crate::manifest::{kind, load_v1, Loaded};
 use crate::release::{load_valid, EXIT_OK};
 use clap::{Args, Subcommand};
-use cloakpipe_receipt::approval::{is_valid_operation_id, OPERATION_ID_FORBIDDEN, parse_json_strict, sign_approval, Approval};
+use cloakpipe_mcp::quorum::receipt_name;
+use cloakpipe_receipt::approval::{is_valid_operation_id, OPERATION_ID_FORBIDDEN, parse_json_strict, read_unverified, sign_approval, Approval};
+use cloakpipe_receipt::dsse::parse_rfc3339;
 use cloakpipe_release::action::{fingerprint, ToolCallFingerprint};
 use cloakpipe_release::v1::ManifestKind;
 use serde_json::{json, Value};
@@ -56,13 +58,16 @@ pub struct ApproveArgs {
     /// How long the approval stays valid: <n>s, <n>m, <n>h or <n>d
     #[arg(long, default_value = "15m")]
     pub expires: String,
-    /// Operation id the call performs (default: a fresh UUID v4)
+    /// Operation id the call performs (default: a fresh UUID v4; for a call
+    /// that needs several approvers, the id of the receipts already in --out).
+    /// Every approver of one call must sign the same one
     #[arg(long = "operation-id")]
     pub operation_id: Option<String>,
     /// Approval time, RFC 3339 (default: now)
     #[arg(long)]
     pub now: Option<String>,
-    /// Directory to write <fingerprint hex>.approval.json into (created if missing)
+    /// Directory to write <fingerprint hex>.approval.json into (created if
+    /// missing); one file per approver when the call needs several
     #[arg(long)]
     pub out: PathBuf,
 }
@@ -79,7 +84,7 @@ pub fn approve(a: ApproveArgs) -> i32 {
 
 /// The manifest and the fingerprint of the call `tool(arguments file)`. A
 /// legacy Agent Release must be certifiable, as before.
-fn call(manifest: &Path, tool: &str, arguments: &Path) -> Res<(Loaded, ToolCallFingerprint)> {
+fn call(manifest: &Path, tool: &str, arguments: &Path) -> Res<(Loaded, ToolCallFingerprint, Value)> {
     let m = match kind(manifest)? {
         ManifestKind::V1 => Loaded::V1(Box::new(load_v1(manifest)?)),
         ManifestKind::Legacy => Loaded::Legacy(Box::new(load_valid(manifest)?)),
@@ -88,11 +93,11 @@ fn call(manifest: &Path, tool: &str, arguments: &Path) -> Res<(Loaded, ToolCallF
     let arguments: Value =
         parse_json_strict(&src).map_err(|e| invalid(format_args!("--args {}: not JSON: {e}", arguments.display())))?;
     let fp = fingerprint(&m.digest(), tool, &arguments);
-    Ok((m, fp))
+    Ok((m, fp, arguments))
 }
 
 fn fingerprint_cmd(a: &FingerprintArgs) -> Res<i32> {
-    let (_, fp) = call(&a.manifest, &a.tool, &a.arguments)?;
+    let (_, fp, _) = call(&a.manifest, &a.tool, &a.arguments)?;
     println!("{fp}");
     Ok(EXIT_OK)
 }
@@ -114,7 +119,7 @@ fn approve_inner(a: &ApproveArgs) -> Res<i32> {
     let expires = duration(&a.expires)
         .ok_or_else(|| usage(format_args!("--expires {:?}: expected a positive <n>s, <n>m, <n>h or <n>d", a.expires)))?;
     let operation_id = match &a.operation_id {
-        Some(id) if is_valid_operation_id(id) => id.clone(),
+        Some(id) if is_valid_operation_id(id) => Some(id.clone()),
         Some(id) => {
             return Err(usage(format_args!(
                 "--operation-id {id:?}: expected 1-128 ASCII letters, digits, '-', '_', '.' or ':', \
@@ -122,12 +127,12 @@ fn approve_inner(a: &ApproveArgs) -> Res<i32> {
                 OPERATION_ID_FORBIDDEN.join(", ")
             )))
         }
-        None => uuid::Uuid::new_v4().to_string(),
+        None => None,
     };
     let now = now_arg(a.now.as_deref())?;
     let not_after = now.checked_add_signed(expires).ok_or_else(|| usage("--expires: out of range"))?;
     let (key, keyid) = signing_key(&a.key)?;
-    let (m, fp) = call(&a.manifest, &a.tool, &a.arguments)?;
+    let (m, fp, arguments) = call(&a.manifest, &a.tool, &a.arguments)?;
     if !m.declares(&a.tool) {
         return Err(invalid(format_args!("tool {:?} is not declared by the manifest", a.tool)));
     }
@@ -137,6 +142,18 @@ fn approve_inner(a: &ApproveArgs) -> Res<i32> {
     let Some(task_id) = task.get("taskId").and_then(Value::as_str) else {
         return Err(invalid(format_args!("task context {}: needs a string taskId", a.task_context.display())));
     };
+
+    let quorum = match &m {
+        Loaded::V1(m) => m.rule(&a.tool).and_then(|r| r.quorum(Some(&arguments))),
+        Loaded::Legacy(_) => None,
+    };
+    if quorum.is_some_and(|q| !q.keys.is_empty() && !q.keys.contains(&keyid)) {
+        return Err(invalid(format_args!("{keyid} may not approve this call: the manifest's approval.approvers does not list it")));
+    }
+    let required = quorum.map_or(1, |q| q.count);
+    // The receipts of one approval name one operation: join what is there.
+    let joined = || if required > 1 { pending_operation(&a.out, &fp, &m.digest().to_string(), task_id, now) } else { None };
+    let operation_id = operation_id.or_else(joined).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let approval = Approval {
         release: m.digest().to_string(),
@@ -150,10 +167,11 @@ fn approve_inner(a: &ApproveArgs) -> Res<i32> {
     let envelope = sign_approval(&fp, &approval, &key, &keyid);
     let bytes = format!("{}\n", serde_json::to_string_pretty(&envelope).expect("serialisable"));
     std::fs::create_dir_all(&a.out).map_err(|e| usage(format_args!("cannot create {}: {e}", a.out.display())))?;
-    let path = a.out.join(format!("{}.approval.json", fp.hex()));
+    let name = if required > 1 { receipt_name(&fp.hex(), &key.verifying_key().to_bytes()) } else { format!("{}.approval.json", fp.hex()) };
+    let path = a.out.join(name);
     write_atomic(&path, bytes.as_bytes()).map_err(|e| usage(format_args!("cannot write {}: {e}", path.display())))?;
 
-    let report = json!({
+    let mut report = json!({
         "receipt": path.to_string_lossy(),
         "fingerprint": fp.to_string(),
         "digest": format!("sha256:{}", hex::encode(Sha256::digest(bytes.as_bytes()))),
@@ -161,8 +179,28 @@ fn approve_inner(a: &ApproveArgs) -> Res<i32> {
         "approver": approval.approver,
         "notAfter": approval.not_after,
     });
+    if required > 1 {
+        report["required"] = json!(required);
+    }
     println!("{}", serde_json::to_string_pretty(&report).expect("serialisable"));
     Ok(EXIT_OK)
+}
+
+/// The operation that receipts already in `out` approve this call as, if one
+/// of them is still valid: the next approver signs the same one. The
+/// signatures are the gate's to check; the ids are all that is read here.
+fn pending_operation(out: &Path, fp: &ToolCallFingerprint, release: &str, task_id: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let hex = fp.hex();
+    let files = std::fs::read_dir(out).ok()?.flatten().map(|e| e.path());
+    let ours = files.filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&hex) && n.ends_with(".approval.json")));
+    ours.filter_map(|p| {
+        let (call, a) = read_unverified(&serde_json::from_slice(&std::fs::read(p).ok()?).ok()?)?;
+        let valid = parse_rfc3339(&a.not_after).is_some_and(|t| t > now) && is_valid_operation_id(&a.operation_id);
+        let same = call == hex && a.release == release && a.task_id == task_id;
+        (valid && same).then_some((parse_rfc3339(&a.approved_at)?, a.operation_id))
+    })
+    .max()
+    .map(|(_, id)| id)
 }
 
 /// Write via a temporary file and rename, so a gate never reads a partial receipt.

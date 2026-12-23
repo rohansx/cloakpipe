@@ -138,7 +138,8 @@ upstream received: issue_refund {"amount": 350, "ticket_id": "T-1042"}
 ```
 
 - One key per person (or per approving system), so a receipt says who
-  approved. `--approver-key` is repeatable.
+  approved. `--approver-key` is repeatable. To need more than one of them,
+  see [several approvers](MANIFEST.md#several-approvers).
 - To revoke an approver, remove their key from `--approver-key` and restart
   the gate. Receipts they already signed stop verifying at once; there is no
   revocation list.

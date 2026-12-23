@@ -7,7 +7,6 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use cloakpipe_receipt::dsse::TrustedKey;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// Exit early with a code.
@@ -54,7 +53,7 @@ pub(crate) fn rfc3339(t: DateTime<Utc>) -> String {
 
 /// `ed25519:` + first 16 hex chars of SHA-256(public key).
 pub fn keyid(public: &[u8; 32]) -> String {
-    format!("ed25519:{}", &hex::encode(Sha256::digest(public))[..16])
+    cloakpipe_mcp::quorum::keyid(public)
 }
 
 /// The `keygen` file format. Trust files may omit `privateKey`.

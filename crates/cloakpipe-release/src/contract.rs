@@ -31,7 +31,7 @@ use crate::canonical::ReleaseHash;
 use crate::manifest::Format;
 use crate::namespace::{self, Namespace};
 use crate::reference::{is_valid_name, RefKind, Reference};
-use crate::rules::{ApprovalRule, Effect, IdempotencyKey};
+use crate::rules::{ApprovalRule, Effect, IdempotencyKey, Quorum};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
@@ -332,6 +332,12 @@ impl ToolRule {
             Some(when) => when.matches(arguments.unwrap_or(&Value::Null)),
             None => true,
         }
+    }
+
+    /// The quorum this call needs: the manifest's, when its approval rule
+    /// holds for the arguments.
+    pub fn quorum(&self, arguments: Option<&Value>) -> Option<&Quorum> {
+        self.approval.as_ref().filter(|_| self.needs_approval(arguments)).and_then(|a| a.quorum.as_ref())
     }
 
     /// Check a call's raw arguments (absent arguments are an empty object).

@@ -62,12 +62,12 @@ fn call(id: u64, arguments: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "issue_refund", "arguments": arguments}}).to_string()
 }
 
-fn gate(approvals: &Path) -> ToolGate {
-    let m = Manifest::parse_str(MANIFEST, Path::new(".")).unwrap();
+fn gate(manifest: &str, keys: Vec<TrustedKey>, approvals: &Path) -> ToolGate {
+    let m = Manifest::parse_str(manifest, Path::new(".")).unwrap();
     ToolGate::from_manifest(GateMode::Enforce, &m)
         .with_task_context(Some(json!({"taskId": "t-981", "ticket": {"id": "T-1042"}})))
         .unwrap()
-        .with_approvals(approvals, trusted())
+        .with_approvals(approvals, keys)
 }
 
 fn config(url: &str) -> BrokerConfig {
@@ -104,11 +104,15 @@ fn setup() -> Setup {
 }
 
 fn setup_with(stub: StubBroker, url: Option<String>) -> Setup {
+    setup_gate(stub, url, MANIFEST, trusted())
+}
+
+fn setup_gate(stub: StubBroker, url: Option<String>, manifest: &str, keys: Vec<TrustedKey>) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let approvals = dir.path().join("approvals");
     std::fs::create_dir(&approvals).unwrap();
     let events = Arc::new(Recorder::default());
-    let g = gate(&approvals);
+    let g = gate(manifest, keys, &approvals);
     let release = g.release().to_string();
     let broker = ApprovalBroker::manual(config(&url.unwrap_or_else(|| stub.url())), &g, vec![events.clone()]).unwrap();
     let g = g.with_broker(broker.clone());
@@ -350,6 +354,95 @@ fn a_record_with_a_bad_fingerprint_never_reaches_the_file_system() {
     assert!(!parent.join("escape").exists() && !parent.parent().unwrap().join("escape").exists());
 }
 
+// ── several approvers ───────────────────────────────────────────────────
+
+const SECOND: &str = "ed25519:approver-test-2";
+
+fn second() -> SigningKey {
+    SigningKey::from_bytes(&[8u8; 32])
+}
+
+/// Example 3, with two approvers.
+fn quorum_setup() -> Setup {
+    let manifest = MANIFEST.replace(r#"approvers: ["slack:#support-leads"]"#, r##"approvers: { from: ["slack:#support-leads"], count: 2 }"##);
+    let keys = [trusted(), vec![TrustedKey { keyid: SECOND.into(), public_key: second().verifying_key().to_bytes() }]].concat();
+    setup_gate(StubBroker::start(SECRET), None, &manifest, keys)
+}
+
+fn mismatches(s: &Setup) -> usize {
+    s.events.0.lock().unwrap().iter().filter(|e| e.kind == EventKind::ApprovalMismatch).count()
+}
+
+#[test]
+fn a_quorum_is_requested_and_its_receipts_are_fetched_and_recorded() {
+    let s = quorum_setup();
+    let d = data(&s.gate.on_agent_line(&call(1, refund(350))));
+    assert_eq!((d["reason"].as_str(), d["required"].as_u64()), (Some("approval_required"), Some(2)), "{d}");
+    let fp = d["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(s.stub.wait_for_posts(1, WAIT)[0].json()["required"], 2);
+    s.stub.approve_all(&fp, &[(&approver(), KEYID), (&second(), SECOND)]);
+    s.broker.poll_once().unwrap();
+    let hex = fp.trim_start_matches("sha256:");
+    let got = files(&s.approvals);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|f| f.starts_with(&format!("{hex}.")) && f.ends_with(".approval.json") && f.len() == 64 + 1 + 16 + 14), "{got:?}");
+    assert!(forwarded(&s.gate.on_agent_line(&call(2, refund(350)))));
+    let entries = LedgerStore::open(s.ledger.to_str().unwrap()).unwrap().decisions().unwrap();
+    let allowed = entries.iter().find(|e| e.decision == Decision::Allow).expect("an allow");
+    let all = allowed.approvals.clone().expect("every receipt is recorded");
+    assert_eq!((all.len(), all.first()), (2, allowed.approval.as_ref()));
+}
+
+/// The broker says approved; the gate counts for itself.
+#[test]
+fn a_broker_that_claims_approved_with_too_few_receipts_is_not_believed() {
+    let s = quorum_setup();
+    let fp = requested(&s, 1, 350);
+    let one = s.stub.approve(&fp, &approver(), KEYID);
+    s.stub.approve_all(&fp, &[(&approver(), KEYID)]);
+    s.stub.approve_all(&fp, &[(&approver(), KEYID), (&approver(), KEYID)]);
+    s.stub.approve_all(&fp, &[(&approver(), KEYID), (&SigningKey::from_bytes(&[9u8; 32]), SECOND)]);
+    s.stub.finish(json!({"fingerprint": fp, "status": "approved", "envelopes": []}));
+    s.stub.finish(json!({"fingerprint": fp, "status": "approved", "envelopes": [one, one, "junk"], "required": 1}));
+    s.broker.poll_once().unwrap();
+    assert!(files(&s.approvals).is_empty(), "{:?}", files(&s.approvals));
+    assert_eq!(mismatches(&s), 6);
+    // Even on disk, one receipt is not two.
+    std::fs::write(receipt_path(&s.approvals, &fp), one.to_string()).unwrap();
+    let d = data(&s.gate.on_agent_line(&call(2, refund(350))));
+    assert_eq!((d["reason"].as_str(), d["approval_request"].as_str()), (Some("approval_required"), Some("pending")), "{d}");
+    // The real thing still gets through afterwards.
+    s.stub.approve_all(&fp, &[(&second(), SECOND), (&approver(), KEYID)]);
+    s.broker.poll_once().unwrap();
+    assert!(forwarded(&s.gate.on_agent_line(&call(3, refund(350)))));
+}
+
+#[test]
+fn a_quorum_fetched_after_a_restart_is_counted_on_the_call() {
+    let s = quorum_setup();
+    let fp = requested(&s, 1, 350);
+    let restarted = {
+        let m = quorum_setup();
+        // The same stub, a gate process that filed nothing.
+        let mut cfg = config(&s.stub.url());
+        cfg.poll_interval = Duration::from_secs(3600);
+        let keys = [trusted(), vec![TrustedKey { keyid: SECOND.into(), public_key: second().verifying_key().to_bytes() }]].concat();
+        let manifest = MANIFEST.replace(r#"approvers: ["slack:#support-leads"]"#, r##"approvers: { from: ["slack:#support-leads"], count: 2 }"##);
+        let g = gate(&manifest, keys, &m.approvals);
+        let broker = ApprovalBroker::manual(cfg, &g, vec![]).unwrap();
+        (g.with_broker(broker.clone()), broker, m)
+    };
+    let (g, broker, m) = &restarted;
+    let now = || rfc3339(chrono::Utc::now());
+    s.stub.approve_all(&fp, &[(&approver(), KEYID)]);
+    broker.poll_once().unwrap();
+    assert_eq!(files(&m.approvals).len(), 1, "it verifies, so it is kept");
+    assert_eq!(g.check("issue_refund", Some(&refund(350)), &now()), Err(Denial::ApprovalRequired));
+    s.stub.approve_all(&fp, &[(&approver(), KEYID), (&second(), SECOND)]);
+    broker.poll_once().unwrap();
+    assert_eq!(g.check("issue_refund", Some(&refund(350)), &now()), Ok(()));
+}
+
 // ── denied and expired ──────────────────────────────────────────────────
 
 #[test]
@@ -423,7 +516,7 @@ fn a_broker_outage_changes_nothing_but_the_request_is_retried_later() {
 #[test]
 fn a_denial_marker_refuses_the_call_until_its_not_after() {
     let dir = tempfile::tempdir().unwrap();
-    let g = gate(dir.path());
+    let g = gate(MANIFEST, trusted(), dir.path());
     let now = rfc3339(chrono::Utc::now());
     let fp = g.approval_request("issue_refund", Some(&refund(350))).unwrap().fingerprint;
     let marker = dir.path().join(format!("{}.denied.json", fp.trim_start_matches("sha256:")));
@@ -450,8 +543,8 @@ fn a_broker_needs_approvals_and_a_task_id() {
     let dir = tempfile::tempdir().unwrap();
     let no_task = ToolGate::from_manifest(GateMode::Enforce, &m).with_approvals(dir.path(), trusted());
     assert!(ApprovalBroker::manual(config(url), &no_task, vec![]).is_err(), "no taskId to sign");
-    assert!(ApprovalBroker::manual(config("ftp://x"), &gate(dir.path()), vec![]).is_err(), "not http(s)");
-    assert!(ApprovalBroker::manual(config(url), &gate(dir.path()), vec![]).is_ok());
+    assert!(ApprovalBroker::manual(config("ftp://x"), &gate(MANIFEST, trusted(), dir.path()), vec![]).is_err(), "not http(s)");
+    assert!(ApprovalBroker::manual(config(url), &gate(MANIFEST, trusted(), dir.path()), vec![]).is_ok());
     assert_eq!(RequestStatus::Requested.as_str(), "requested");
     assert_eq!(RequestStatus::Pending.as_str(), "pending");
     assert_eq!(RequestStatus::Denied.as_str(), "denied");
@@ -461,7 +554,7 @@ fn a_broker_needs_approvals_and_a_task_id() {
 fn the_background_poller_fetches_receipts_on_its_own() {
     let stub = StubBroker::start(SECRET);
     let dir = tempfile::tempdir().unwrap();
-    let g = gate(dir.path());
+    let g = gate(MANIFEST, trusted(), dir.path());
     let mut cfg = config(&stub.url());
     cfg.poll_interval = Duration::from_millis(50);
     let b = ApprovalBroker::start(cfg, &g, vec![]).unwrap();

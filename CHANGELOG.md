@@ -23,6 +23,15 @@ may contain breaking changes; these are marked **Breaking**.
   is stopped (`budget_exceeded`, `loop_detected`). A manifest without them
   keeps its digest ([docs/MANIFEST.md](docs/MANIFEST.md#limits)). `cloakpipe
   hook` refuses a manifest with limits, as it could not count them.
+- Approvals by several people: `approvers: {from: [...], count: N}` in the
+  manifest needs receipts from N different approver keys for the exact call.
+  `from` lists the key ids that may sign, or groups. The gate counts the keys
+  it verified itself, whatever a broker reports, and refuses to start when too
+  few of them are trusted. Approval requests carry `required`, brokers answer
+  with `envelopes`, `cloakpipe approve` writes one receipt per approver, and
+  the decision ledger lists them in an optional `approvals`
+  ([docs/MANIFEST.md](docs/MANIFEST.md#several-approvers)). A manifest that
+  does not use it keeps its digest and behaviour.
 - Decision ledger: an optional `session` member, and `session.open`,
   `session.update` and `session.close` events. Entries of a gate without
   sessions are unchanged, and existing verifiers accept the new ones.

@@ -226,7 +226,7 @@ approval:
 | Key | Meaning |
 |---|---|
 | `when` | Approval is needed only when this holds. Without `when`, every call needs approval. |
-| `approvers` | Free-form routing strings. The gate does not contact anyone; it puts them in the `approval_required` refusal with the call `fingerprint`, so your approval flow knows where to send the request. |
+| `approvers` | Free-form routing strings. The gate does not contact anyone; it puts them in the `approval_required` refusal with the call `fingerprint`, so your approval flow knows where to send the request. Or `{from, count}`: see [several approvers](#several-approvers). |
 | `ttl` | The longest validity a receipt may have (`notAfter - approvedAt`): `30s`, `15m`, `1h30m`, `1d`. A receipt valid for longer is `approval_invalid`. |
 | `show` | Top-level arguments (declared under `args`) whose values an approval broker may see in a request, so the approver can decide: `[amount, ticket_id]`. Scalar values only: an argument declared `type: object` or `type: array` is refused, and an object or array value of an untyped argument is left out. Default: none, and no other value is ever sent. Keep it short: see [APPROVALS.md](APPROVALS.md#what-the-broker-sees). |
 
@@ -237,6 +237,37 @@ number, a quoted string (`'EUR'` or `"EUR"`), `true` or `false`; joined with
 parsed at load, so a typo stops the gate at start-up. A comparison that
 meets a missing value or a value of another type **holds**, so a malformed
 call needs approval instead of slipping past it.
+
+### Several approvers
+
+```yaml
+approval:
+  when: "amount > 1000"
+  approvers:
+    from: ["ed25519:3f1a9c0b5d2e7a41", "ed25519:77c20e9b1f6d4a83", "ed25519:b0419d5ce2873f6a"]
+    count: 2
+  ttl: 15m
+```
+
+The call runs once `count` different approver keys have each signed a
+receipt for that exact call. `count` is at least 1 (the default).
+
+- `from` with **key ids** (`ed25519:` and 16 hex characters, as `cloakpipe
+  release keygen` prints them): only those keys may sign, even with
+  `count: 1`. `count` may not exceed the number of keys listed.
+- `from` with **groups** (`["slack:#support-leads"]`): routes, as in the list
+  form. Any key given with `--approver-key` may sign. The gate cannot know
+  who is in a group, so pin only keys that may approve.
+- One or the other: a list that mixes both is refused.
+
+The gate counts keys, not key ids: one key trusted under two ids is one
+approver. It refuses to start when fewer than `count` of the keys given with
+`--approver-key` could sign. The quorum applies when this rule's `when`
+holds; a call held only by a Cedar `@approval` permit needs one receipt.
+The plain list form means what it always did, one receipt by any trusted
+key, even if its entries look like key ids; a manifest that does not use
+`{from, count}` keeps its digest. Gates before this version refuse to load
+a manifest that does.
 
 A Cedar permit annotated `@approval("<route>")` can also require approval
 ([POLICY.md](POLICY.md#approval)); either one is enough, and their routes

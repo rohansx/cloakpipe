@@ -174,7 +174,11 @@ Anchor times come from the TSA and Rekor, not from the host.
 
 **Approver key compromise.** A stolen approver key can approve calls the
 contract and policy allow until it is removed from `--approver-key`; there
-is no revocation list.
+is no revocation list. Where one stolen key must not be enough, require
+[several approvers](MANIFEST.md#several-approvers): the gate counts different
+keys among the receipts it verified itself. That does not help against a
+broker that holds all of the keys: whoever controls it can sign with each.
+Keep at least one listed key outside it if that matters.
 
 **Approval brokers.** With `--approvals-url`, a broker that holds approver
 keys can approve whatever those keys can: pin only the keys you mean to

@@ -5,6 +5,7 @@
 //!   approval receipt, operation identity) and their [`Denial`]s.
 //! - [`broker`]: files approval requests with an approval broker and fetches
 //!   receipts, off the decision path.
+//! - [`quorum`]: calls that need several approvers.
 //! - [`operations`]: the durable state of side-effecting calls.
 //! - [`session`]: the task a call is decided against.
 //! - [`events`]: what a decision tells the outside world, and its sinks.
@@ -18,6 +19,7 @@ pub mod broker;
 pub mod events;
 pub mod gate;
 pub mod operations;
+pub mod quorum;
 pub mod session;
 pub mod witness;
 
