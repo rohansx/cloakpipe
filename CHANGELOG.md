@@ -9,6 +9,13 @@ may contain breaking changes; these are marked **Breaking**.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-24
+
+One gate can now serve many tasks and stop one that loops or overspends its
+calls, a call can need several approvers, another party can witness the
+ledger, and `cloakpipe discover` shows which MCP servers run outside the gate.
+Releases also attach macOS binaries for Apple silicon and Intel.
+
 ### Added
 
 - Sessions: one gate can serve several tasks. `mcp-proxy --admin-listen ADDR
@@ -927,7 +934,8 @@ the lean gate. Licence: MIT only.
 
 - First release: privacy middleware for LLM and RAG pipelines.
 
-[Unreleased]: https://github.com/rohansx/cloakpipe/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/rohansx/cloakpipe/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/rohansx/cloakpipe/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/rohansx/cloakpipe/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/rohansx/cloakpipe/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/rohansx/cloakpipe/compare/v0.13.0...v0.14.0

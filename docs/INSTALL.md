@@ -13,19 +13,19 @@ The script is [`install.sh`](../install.sh) in this repository.
 
 | Variable | Effect |
 |---|---|
-| `CLOAKPIPE_VERSION` | The release to install, `0.16.0` or `v0.16.0`. Default: the latest release |
+| `CLOAKPIPE_VERSION` | The release to install, `0.17.0` or `v0.17.0`. Default: the latest release |
 | `CLOAKPIPE_INSTALL_DIR` | Where the binary goes. Default: `~/.local/bin` |
 | `CLOAKPIPE_DRY_RUN=1` or `--dry-run` | Print what it would do and stop |
 
 Prebuilt binaries are static Linux builds for x86_64 and arm64, and, from
-the release after v0.16.0, macOS builds for Apple silicon and Intel. When a
+v0.17.0, macOS builds for Apple silicon and Intel. When a
 release has no binary for your platform the script says so and runs `cargo install --locked
 cloakpipe-cli` at the same version, if cargo is installed.
 
 ## With cargo
 
-`cargo install --locked cloakpipe-cli@0.16.0` installs `cloakpipe` from
-crates.io, and `cargo install --locked cloakpipe-verify@0.16.0` the
+`cargo install --locked cloakpipe-cli@0.17.0` installs `cloakpipe` from
+crates.io, and `cargo install --locked cloakpipe-verify@0.17.0` the
 standalone verifier. From a checkout, use `--path crates/cloakpipe-cli`
 (or `crates/cloakpipe-verify`) instead.
 

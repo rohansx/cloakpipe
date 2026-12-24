@@ -48,7 +48,7 @@ decision.
 curl -fsSL https://cloakpipe.co/install.sh | sh
 ```
 
-Or `cargo install --locked cloakpipe-cli@0.16.0`. Docker and build options
+Or `cargo install --locked cloakpipe-cli@0.17.0`. Docker and build options
 are in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Quickstart
@@ -65,7 +65,7 @@ gate:
 </p>
 
 ```bash
-git clone --branch v0.16.0 https://github.com/rohansx/cloakpipe && cd cloakpipe
+git clone --branch v0.17.0 https://github.com/rohansx/cloakpipe && cd cloakpipe
 ```
 
 <!-- check-docs: run quickstart cwd=examples/support-agent -->

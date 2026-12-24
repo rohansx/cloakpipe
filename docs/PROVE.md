@@ -166,8 +166,8 @@ image's Linux. A static build runs on any of them, and is what the E2B
 x86_64 and aarch64:
 
 ```bash
-curl -L https://github.com/rohansx/cloakpipe/releases/download/v0.16.0/cloakpipe-v0.16.0-x86_64-unknown-linux-musl.tar.gz | tar xz
-cloakpipe prove … --sandbox e2b --cloakpipe-bin cloakpipe-v0.16.0-x86_64-unknown-linux-musl/cloakpipe
+curl -L https://github.com/rohansx/cloakpipe/releases/download/v0.17.0/cloakpipe-v0.17.0-x86_64-unknown-linux-musl.tar.gz | tar xz
+cloakpipe prove … --sandbox e2b --cloakpipe-bin cloakpipe-v0.17.0-x86_64-unknown-linux-musl/cloakpipe
 ```
 
 Or build it:
