@@ -13,19 +13,19 @@ The script is [`install.sh`](../install.sh) in this repository.
 
 | Variable | Effect |
 |---|---|
-| `CLOAKPIPE_VERSION` | The release to install, `0.16.0` or `v0.16.0`. Default: the latest release |
+| `CLOAKPIPE_VERSION` | The release to install, `0.17.0` or `v0.17.0`. Default: the latest release |
 | `CLOAKPIPE_INSTALL_DIR` | Where the binary goes. Default: `~/.local/bin` |
 | `CLOAKPIPE_DRY_RUN=1` or `--dry-run` | Print what it would do and stop |
 
 Prebuilt binaries are static Linux builds for x86_64 and arm64, and, from
-the release after v0.16.0, macOS builds for Apple silicon and Intel. When a
+v0.17.0, macOS builds for Apple silicon and Intel. When a
 release has no binary for your platform the script says so and runs `cargo install --locked
 cloakpipe-cli` at the same version, if cargo is installed.
 
 ## With cargo
 
-`cargo install --locked cloakpipe-cli@0.16.0` installs `cloakpipe` from
-crates.io, and `cargo install --locked cloakpipe-verify@0.16.0` the
+`cargo install --locked cloakpipe-cli@0.17.0` installs `cloakpipe` from
+crates.io, and `cargo install --locked cloakpipe-verify@0.17.0` the
 standalone verifier. From a checkout, use `--path crates/cloakpipe-cli`
 (or `crates/cloakpipe-verify`) instead.
 
@@ -96,6 +96,7 @@ proxy (`cloakpipe start`); see [Other commands](#other-commands).
 | Command | Purpose |
 |---|---|
 | `cloakpipe audit` | Report what local coding agents did, from their session files ([AUDIT.md](AUDIT.md)) |
+| `cloakpipe discover` | List the MCP servers local coding agents are configured with, and which run outside the gate ([DISCOVER.md](DISCOVER.md)) |
 | `cloakpipe hook` | Gate Claude Code's built-in tools ([example](../examples/claude-code-hook/README.md)) |
 | `cloakpipe approve` | Sign an approval receipt for one exact call |
 | `cloakpipe approvals keys` | Fetch an approval broker's approver public keys as `--approver-key` files |

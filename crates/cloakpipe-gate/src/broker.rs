@@ -20,7 +20,9 @@
 //!     atomically, to `<approvals dir>/<fingerprint hex>.approval.json`,
 //!     where the agent's retry finds it. A receipt that does not verify is
 //!     not written; it is logged and raises an `approval.mismatch` event. An
-//!     expired one is dropped.
+//!     expired one is dropped. A call that needs several approvers
+//!     ([`crate::quorum`]) gets all its receipts in one record; if too few
+//!     different approvers signed, whatever the broker says, none is written.
 //!   - `denied`: the call is refused as `approval_denied` until the denial's
 //!     `not_after` (else the request's ttl): in memory, and as a marker
 //!     `<fingerprint hex>.denied.json` (the gate honours a marker after a
@@ -49,10 +51,12 @@ use crate::events::delivery::{client, post_with_retry, Post, Queue, Retry};
 use crate::events::webhook::{sign, SIGNATURE_HEADER};
 use crate::events::{EventKind, EventSink, GateEvent};
 use crate::gate::{GateMode, ToolGate};
+use crate::quorum::{self, Approver, Signed};
 use cloakpipe_ledger::decision::{Decision, Mode};
-use cloakpipe_receipt::approval::{verify_approval, ApprovalCheck, ApprovalError};
+use cloakpipe_receipt::approval::{Approval, ApprovalCheck, ApprovalError};
 use cloakpipe_receipt::dsse::{parse_rfc3339, Envelope, TrustedKey};
 use cloakpipe_release::action::ToolCallFingerprint;
+use cloakpipe_release::v1::Quorum;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -73,6 +77,8 @@ pub const DEFAULT_REQUEST_TTL_SECS: u64 = 900;
 const MAX_REQUEST_SECS: u64 = 366 * 86_400;
 /// The largest poll response read.
 const MAX_POLL_BYTES: usize = 8 << 20;
+/// The most receipts read from one record.
+const MAX_RECEIPTS: usize = 256;
 /// Requests queued before new ones are dropped (and filed on a later retry).
 const QUEUE_CAPACITY: usize = 1024;
 
@@ -148,6 +154,8 @@ pub struct BrokerRequest {
     /// The task the call is for: a receipt must be signed for it.
     pub task_id: String,
     pub approvers: Vec<String>,
+    /// Who must sign, when the manifest sets a quorum for this call.
+    pub quorum: Option<Quorum>,
     /// The tool's `approval.ttl` (seconds), if it sets one.
     pub ttl_secs: Option<u64>,
     /// The `approval.show` values only.
@@ -166,8 +174,17 @@ struct Verifier {
 
 impl Verifier {
     /// Verify `envelope` for `task_id`'s call `fp`: with `tool` when the request is
-    /// known, else for whichever declared tool it names. `Ok(tool)`.
-    fn verify(&self, task_id: &str, fp: ToolCallFingerprint, tool: Option<&str>, envelope: &Envelope, now: &str) -> Result<String, ApprovalError> {
+    /// known, else for whichever declared tool it names. Which of
+    /// `approvers` signed it, and the approval.
+    fn verify(
+        &self,
+        task_id: &str,
+        fp: ToolCallFingerprint,
+        tool: Option<&str>,
+        approvers: &[Approver],
+        envelope: &Envelope,
+        now: &str,
+    ) -> Result<(usize, Approval), ApprovalError> {
         let candidates: Vec<&str> = match tool {
             Some(t) => vec![t],
             None => self.ttls.keys().map(String::as_str).collect(),
@@ -179,16 +196,16 @@ impl Verifier {
                 release: &self.release,
                 tool,
                 task_id,
-                approvers: &self.approvers,
+                approvers: &[],
                 now,
             };
-            match verify_approval(envelope, &check) {
-                Ok(a) => {
+            match quorum::signer(envelope, approvers, &check) {
+                Ok((approver, a)) => {
                     let ttl = self.ttls.get(tool).copied().flatten();
                     return match (ttl, parse_rfc3339(&a.approved_at), parse_rfc3339(&a.not_after)) {
-                        (None, _, _) => Ok(tool.to_string()),
+                        (None, _, _) => Ok((approver, a)),
                         (Some(ttl), Some(from), Some(to)) if (to - from).num_seconds() <= i64::try_from(ttl).unwrap_or(i64::MAX) => {
-                            Ok(tool.to_string())
+                            Ok((approver, a))
                         }
                         _ => Err(ApprovalError::Invalid("validity window exceeds the tool's approval ttl".into())),
                     };
@@ -213,6 +230,7 @@ struct Meta {
 /// A request filed and not finished.
 struct Open {
     tool: String,
+    quorum: Option<Quorum>,
     /// Accepted by the broker (else still being sent).
     accepted: bool,
     /// Unix seconds: after this the request is filed anew.
@@ -352,7 +370,7 @@ impl ApprovalBroker {
         let meta = &self.inner.meta;
         // A request lapses after the ttl (capped, so any manifest ttl is a valid time).
         let expires = now + chrono::Duration::seconds(i64::try_from(ttl.min(MAX_REQUEST_SECS)).unwrap_or(0));
-        let body = json!({
+        let mut body = json!({
             "schema": REQUEST_SCHEMA,
             "fingerprint": req.fingerprint.to_string(),
             "release": meta.release_name,
@@ -367,8 +385,12 @@ impl ApprovalBroker {
             "ledger_seq": req.ledger_seq,
             "shown": Value::Object(req.shown),
         });
+        // Without a quorum the request is as it always was.
+        if let Some(q) = &req.quorum {
+            body["required"] = json!(q.count);
+        }
         let body = serde_json::to_vec(&body).unwrap_or_default();
-        s.open.insert(key.clone(), Open { tool: req.tool, accepted: false, expires: expires.timestamp(), ttl_secs: ttl });
+        s.open.insert(key.clone(), Open { tool: req.tool, quorum: req.quorum, accepted: false, expires: expires.timestamp(), ttl_secs: ttl });
         drop(s);
         if !self.queue.push(Filing { key: key.clone(), body }) {
             lock(&self.inner.state).open.remove(&key);
@@ -546,29 +568,30 @@ fn handle(inner: &Inner, record: &Value, now: chrono::DateTime<chrono::Utc>) {
     let unix = now.timestamp();
     match record["status"].as_str() {
         Some("approved") => {
-            let tool = lock(&inner.state).open.get(&key).map(|o| o.tool.clone());
-            let envelope = match serde_json::from_value::<Envelope>(record["envelope"].clone()) {
-                Ok(e) => e,
-                Err(_) => return mismatch(inner, tool.as_deref(), "the record carries no DSSE envelope"),
+            let (tool, needed) = match lock(&inner.state).open.get(&key) {
+                Some(o) => (Some(o.tool.clone()), Some(o.quorum.clone())),
+                None => (None, None),
             };
-            match inner.verifier.verify(task_id, fp, tool.as_deref(), &envelope, &rfc3339(now)) {
-                Ok(_) => {
-                    let bytes = format!("{}\n", serde_json::to_string_pretty(&envelope).unwrap_or_default());
-                    if let Err(e) = write_atomic(&dir, &format!("{hex}.approval.json"), bytes.as_bytes()) {
-                        eprintln!("warning: cloakpipe approvals: cannot write a verified receipt: {e}");
-                        return;
-                    }
-                    let _ = std::fs::remove_file(dir.join(format!("{hex}.denied.json")));
-                    let mut s = lock(&inner.state);
-                    s.open.remove(&key);
-                    s.denied.remove(&key);
-                }
+            let receipts = match verified_receipts(inner, record, task_id, fp, tool.as_deref(), needed.as_ref(), &rfc3339(now)) {
+                Ok(r) => r,
                 Err(ApprovalError::Expired) => {
                     eprintln!("warning: cloakpipe approvals: an approval arrived expired and was dropped");
                     lock(&inner.state).open.remove(&key);
+                    return;
                 }
-                Err(e) => mismatch(inner, tool.as_deref(), &e.to_string()),
+                Err(ApprovalError::Invalid(why)) => return mismatch(inner, tool.as_deref(), &why),
+            };
+            for (name, envelope) in receipts {
+                let bytes = format!("{}\n", serde_json::to_string_pretty(&envelope).unwrap_or_default());
+                if let Err(e) = write_atomic(&dir, &name, bytes.as_bytes()) {
+                    eprintln!("warning: cloakpipe approvals: cannot write a verified receipt: {e}");
+                    return;
+                }
             }
+            let _ = std::fs::remove_file(dir.join(format!("{hex}.denied.json")));
+            let mut s = lock(&inner.state);
+            s.open.remove(&key);
+            s.denied.remove(&key);
         }
         Some("denied") => {
             let mut s = lock(&inner.state);
@@ -601,6 +624,51 @@ fn handle(inner: &Inner, record: &Value, now: chrono::DateTime<chrono::Utc>) {
         }
         _ => eprintln!("warning: cloakpipe approvals: a record with an unknown status was ignored"),
     }
+}
+
+/// The verified receipts of an approved record, with the file each belongs
+/// in: `envelope`, or `envelopes` for a call that needs several approvers.
+/// `needed`: the quorum of the request, when this process filed it. After a
+/// restart it is unknown: what verifies is kept, and the gate counts on the call.
+fn verified_receipts(
+    inner: &Inner,
+    record: &Value,
+    task_id: &str,
+    fp: ToolCallFingerprint,
+    tool: Option<&str>,
+    needed: Option<&Option<Quorum>>,
+    now: &str,
+) -> Result<Vec<(String, Envelope)>, ApprovalError> {
+    let invalid = |why: &str| ApprovalError::Invalid(why.into());
+    let several = record["envelopes"].as_array();
+    let raw: &[Value] = several.map_or(std::slice::from_ref(&record["envelope"]), Vec::as_slice);
+    let quorum = needed.and_then(Option::as_ref);
+    let approvers = quorum::approvers(&inner.verifier.approvers, quorum);
+    if raw.len() > MAX_RECEIPTS {
+        return Err(invalid("the record carries too many receipts"));
+    }
+    let (mut signed, mut last) = (Vec::new(), invalid("the record carries no DSSE envelope"));
+    for value in raw {
+        let Ok(envelope) = serde_json::from_value::<Envelope>(value.clone()) else { continue };
+        match inner.verifier.verify(task_id, fp, tool, &approvers, &envelope, now) {
+            Ok((approver, approval)) => signed.push(Signed { approver, approval, receipt: envelope }),
+            Err(e) => last = e,
+        }
+    }
+    let count = quorum.map_or(1, |q| q.count);
+    let found = signed.len();
+    let receipts = quorum::complete(signed, count).ok_or(match last {
+        ApprovalError::Invalid(_) if found > 0 => ApprovalError::Invalid(format!("{count} different approvers must sign one operation; too few did")),
+        e => e,
+    })?;
+    let hex = fp.hex();
+    let single = if needed.is_some() { count == 1 } else { several.is_none() };
+    let name = |s: &Signed<Envelope>| match approvers.get(s.approver).and_then(|a| a.first()) {
+        Some(key) if !single => quorum::receipt_name(&hex, &key.public_key),
+        _ => format!("{hex}.approval.json"),
+    };
+    let kept = if single { 1 } else { receipts.len() };
+    Ok(receipts.into_iter().take(kept).map(|s| (name(&s), s.receipt)).collect())
 }
 
 /// A receipt that does not verify: not written, logged, and an

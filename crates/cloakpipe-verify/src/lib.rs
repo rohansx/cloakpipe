@@ -21,3 +21,4 @@ pub mod trust;
 pub mod pack;
 pub mod ustar;
 pub mod verify;
+pub mod witness;

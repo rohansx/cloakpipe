@@ -834,152 +834,6 @@ fn sth_signed_payload(
     buf
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bundle::{BatchHead, SignedBatchHead};
-
-    fn h32() -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"test");
-        let out = h.finalize();
-        let mut out32 = [0u8; 32];
-        out32.copy_from_slice(&out);
-        out32
-    }
-
-    #[test]
-    fn leaf_hash_is_deterministic() {
-        assert_eq!(leaf_hash(b"x"), leaf_hash(b"x"));
-        assert_ne!(leaf_hash(b"x"), leaf_hash(b"y"));
-    }
-
-    #[test]
-    fn node_hash_changes_with_inputs() {
-        let a = h32();
-        let b = [1u8; 32];
-        assert_ne!(node_hash(&a, &b), node_hash(&b, &a));
-    }
-
-    #[test]
-    fn domain_separation_blocks_leaf_as_node() {
-        let l = leaf_hash(b"x");
-        let n = node_hash(&h32(), &[0u8; 32]);
-        assert_ne!(l, n);
-    }
-
-    #[test]
-    fn parse_rfc3339_accepts_zulu() {
-        let t = parse_rfc3339("2026-07-02T12:00:00Z").expect("parse");
-        assert_eq!(t, 1782993600);
-    }
-
-    #[test]
-    fn parse_rfc3339_accepts_offset() {
-        let t = parse_rfc3339("2026-07-02T12:00:00+00:00").expect("parse");
-        assert_eq!(t, 1782993600);
-    }
-
-    #[test]
-    fn parse_rfc3339_offset_shifts_time() {
-        // 12:00:00+05:00 == 07:00:00Z
-        let plus5 = parse_rfc3339("2026-07-02T12:00:00+05:00").expect("parse");
-        let utc7 = parse_rfc3339("2026-07-02T07:00:00Z").expect("parse");
-        assert_eq!(plus5, utc7);
-    }
-
-    #[test]
-    fn parse_rfc3339_rejects_garbage() {
-        assert!(parse_rfc3339("not-a-date").is_err());
-    }
-
-    #[test]
-    fn parse_rfc3339_rejects_non_ascii_without_panicking() {
-        // A multibyte char straddling the offset split must not panic.
-        assert!(parse_rfc3339("2026-07-02T12:00:00+0é:00").is_err());
-        assert!(parse_rfc3339("2026-07-02T12:00:00é+0:00").is_err());
-    }
-
-    #[test]
-    fn parse_rfc3339_compares_correctly() {
-        let a = parse_rfc3339("2026-07-02T12:00:00Z").unwrap();
-        let b = parse_rfc3339("2026-07-02T12:01:00Z").unwrap();
-        assert!(a < b);
-    }
-
-    #[test]
-    fn subject_hash_for_batch_is_deterministic() {
-        let h = BatchHead {
-            batch_id: "b1".into(),
-            first_seq: 0,
-            last_seq: 9,
-            merkle_root: hex_lower(&[7u8; 32]),
-            algorithm: "ed25519".into(),
-            signed_time: Some("2026-07-02T12:00:00Z".into()),
-            signature: SignedBatchHead {
-                key_id: "k1".into(),
-                algorithm: "ed25519".into(),
-                value: hex_lower(&[0u8; 64]),
-            },
-        };
-        assert_eq!(subject_hash_for_batch(&h), subject_hash_for_batch(&h));
-    }
-
-    #[test]
-    fn back_dating_detected() {
-        // anchor time < signed_time => back-dating.
-        let head = BatchHead {
-            batch_id: "b".into(),
-            first_seq: 0,
-            last_seq: 0,
-            merkle_root: hex_lower(&[0u8; 32]),
-            algorithm: "ed25519".into(),
-            signed_time: Some("2026-07-02T13:00:00Z".into()),
-            signature: SignedBatchHead {
-                key_id: "k".into(),
-                algorithm: "ed25519".into(),
-                value: hex_lower(&[0u8; 64]),
-            },
-        };
-        let err = check_no_back_dating("b", &head, "2026-07-02T12:00:00Z").unwrap_err();
-        assert!(matches!(err, AnchorVerifyError::BackDating { .. }));
-    }
-
-    #[test]
-    fn no_back_dating_when_anchor_after_signed_time() {
-        let head = BatchHead {
-            batch_id: "b".into(),
-            first_seq: 0,
-            last_seq: 0,
-            merkle_root: hex_lower(&[0u8; 32]),
-            algorithm: "ed25519".into(),
-            signed_time: Some("2026-07-02T12:00:00Z".into()),
-            signature: SignedBatchHead {
-                key_id: "k".into(),
-                algorithm: "ed25519".into(),
-                value: hex_lower(&[0u8; 64]),
-            },
-        };
-        check_no_back_dating("b", &head, "2026-07-02T12:01:00Z").unwrap();
-    }
-
-    #[test]
-    fn signed_payload_format_is_stable() {
-        let payload = tsa_signed_payload(42, "ed25519", "2026-07-02T12:00:00Z", &[0u8; 32], "tsa-1");
-        // serial || algorithm || 0xff || time || 0xff || imprint || 0xff || identity
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&42u64.to_be_bytes());
-        expected.extend_from_slice(b"ed25519");
-        expected.push(0xff);
-        expected.extend_from_slice(b"2026-07-02T12:00:00Z");
-        expected.push(0xff);
-        expected.extend_from_slice(&[0u8; 32]);
-        expected.push(0xff);
-        expected.extend_from_slice(b"tsa-1");
-        assert_eq!(payload, expected);
-    }
-}
-
 /// Verify the manifest: signature, declared counts, batch/anchor
 /// references, and policy pack coverage of every record.
 pub fn verify_manifest(bundle: &Bundle) -> Result<(), ManifestError> {
@@ -1155,4 +1009,150 @@ pub fn check_trusted_signer(
         return Err(ManifestError::UntrustedSigner(key_id.clone()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle::{BatchHead, SignedBatchHead};
+
+    fn h32() -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"test");
+        let out = h.finalize();
+        let mut out32 = [0u8; 32];
+        out32.copy_from_slice(&out);
+        out32
+    }
+
+    #[test]
+    fn leaf_hash_is_deterministic() {
+        assert_eq!(leaf_hash(b"x"), leaf_hash(b"x"));
+        assert_ne!(leaf_hash(b"x"), leaf_hash(b"y"));
+    }
+
+    #[test]
+    fn node_hash_changes_with_inputs() {
+        let a = h32();
+        let b = [1u8; 32];
+        assert_ne!(node_hash(&a, &b), node_hash(&b, &a));
+    }
+
+    #[test]
+    fn domain_separation_blocks_leaf_as_node() {
+        let l = leaf_hash(b"x");
+        let n = node_hash(&h32(), &[0u8; 32]);
+        assert_ne!(l, n);
+    }
+
+    #[test]
+    fn parse_rfc3339_accepts_zulu() {
+        let t = parse_rfc3339("2026-07-02T12:00:00Z").expect("parse");
+        assert_eq!(t, 1782993600);
+    }
+
+    #[test]
+    fn parse_rfc3339_accepts_offset() {
+        let t = parse_rfc3339("2026-07-02T12:00:00+00:00").expect("parse");
+        assert_eq!(t, 1782993600);
+    }
+
+    #[test]
+    fn parse_rfc3339_offset_shifts_time() {
+        // 12:00:00+05:00 == 07:00:00Z
+        let plus5 = parse_rfc3339("2026-07-02T12:00:00+05:00").expect("parse");
+        let utc7 = parse_rfc3339("2026-07-02T07:00:00Z").expect("parse");
+        assert_eq!(plus5, utc7);
+    }
+
+    #[test]
+    fn parse_rfc3339_rejects_garbage() {
+        assert!(parse_rfc3339("not-a-date").is_err());
+    }
+
+    #[test]
+    fn parse_rfc3339_rejects_non_ascii_without_panicking() {
+        // A multibyte char straddling the offset split must not panic.
+        assert!(parse_rfc3339("2026-07-02T12:00:00+0é:00").is_err());
+        assert!(parse_rfc3339("2026-07-02T12:00:00é+0:00").is_err());
+    }
+
+    #[test]
+    fn parse_rfc3339_compares_correctly() {
+        let a = parse_rfc3339("2026-07-02T12:00:00Z").unwrap();
+        let b = parse_rfc3339("2026-07-02T12:01:00Z").unwrap();
+        assert!(a < b);
+    }
+
+    #[test]
+    fn subject_hash_for_batch_is_deterministic() {
+        let h = BatchHead {
+            batch_id: "b1".into(),
+            first_seq: 0,
+            last_seq: 9,
+            merkle_root: hex_lower(&[7u8; 32]),
+            algorithm: "ed25519".into(),
+            signed_time: Some("2026-07-02T12:00:00Z".into()),
+            signature: SignedBatchHead {
+                key_id: "k1".into(),
+                algorithm: "ed25519".into(),
+                value: hex_lower(&[0u8; 64]),
+            },
+        };
+        assert_eq!(subject_hash_for_batch(&h), subject_hash_for_batch(&h));
+    }
+
+    #[test]
+    fn back_dating_detected() {
+        // anchor time < signed_time => back-dating.
+        let head = BatchHead {
+            batch_id: "b".into(),
+            first_seq: 0,
+            last_seq: 0,
+            merkle_root: hex_lower(&[0u8; 32]),
+            algorithm: "ed25519".into(),
+            signed_time: Some("2026-07-02T13:00:00Z".into()),
+            signature: SignedBatchHead {
+                key_id: "k".into(),
+                algorithm: "ed25519".into(),
+                value: hex_lower(&[0u8; 64]),
+            },
+        };
+        let err = check_no_back_dating("b", &head, "2026-07-02T12:00:00Z").unwrap_err();
+        assert!(matches!(err, AnchorVerifyError::BackDating { .. }));
+    }
+
+    #[test]
+    fn no_back_dating_when_anchor_after_signed_time() {
+        let head = BatchHead {
+            batch_id: "b".into(),
+            first_seq: 0,
+            last_seq: 0,
+            merkle_root: hex_lower(&[0u8; 32]),
+            algorithm: "ed25519".into(),
+            signed_time: Some("2026-07-02T12:00:00Z".into()),
+            signature: SignedBatchHead {
+                key_id: "k".into(),
+                algorithm: "ed25519".into(),
+                value: hex_lower(&[0u8; 64]),
+            },
+        };
+        check_no_back_dating("b", &head, "2026-07-02T12:01:00Z").unwrap();
+    }
+
+    #[test]
+    fn signed_payload_format_is_stable() {
+        let payload = tsa_signed_payload(42, "ed25519", "2026-07-02T12:00:00Z", &[0u8; 32], "tsa-1");
+        // serial || algorithm || 0xff || time || 0xff || imprint || 0xff || identity
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&42u64.to_be_bytes());
+        expected.extend_from_slice(b"ed25519");
+        expected.push(0xff);
+        expected.extend_from_slice(b"2026-07-02T12:00:00Z");
+        expected.push(0xff);
+        expected.extend_from_slice(&[0u8; 32]);
+        expected.push(0xff);
+        expected.extend_from_slice(b"tsa-1");
+        assert_eq!(payload, expected);
+    }
 }

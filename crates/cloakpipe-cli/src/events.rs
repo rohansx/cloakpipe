@@ -64,11 +64,12 @@ impl EventArgs {
 
     /// The sinks the flags ask for, checked: a bad flag fails here, before
     /// anything starts.
-    pub fn sinks(&self) -> Res<Vec<Arc<dyn EventSink>>> {
+    /// `witness`: `--witness` signs with the webhook secret too.
+    pub fn sinks(&self, witness: bool) -> Res<Vec<Arc<dyn EventSink>>> {
         let mut sinks: Vec<Arc<dyn EventSink>> = Vec::new();
         if self.webhooks.is_empty() {
-            if self.webhook_secret_file.is_some() {
-                return Err(usage("--webhook-secret-file needs --webhook (the endpoint it signs for)"));
+            if self.webhook_secret_file.is_some() && !witness {
+                return Err(usage("--webhook-secret-file needs --webhook or --witness (the endpoint it signs for)"));
             }
             if self.webhook_format.is_some() {
                 return Err(usage("--webhook-format needs --webhook"));
@@ -113,7 +114,7 @@ impl EventArgs {
 }
 
 /// The secret's bytes, without a trailing newline; empty is refused.
-fn read_secret(path: &Path) -> Res<Vec<u8>> {
+pub fn read_secret(path: &Path) -> Res<Vec<u8>> {
     let raw = std::fs::read(path).map_err(|e| usage(format_args!("cannot read {}: {e}", path.display())))?;
     let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
     let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
@@ -131,9 +132,25 @@ fn http_url(flag: &str, url: &str) -> Res<()> {
     }
 }
 
+/// `base` with `suffix` (such as `/v1/inventory`) appended, unless it already
+/// ends with it: an http(s) URL without a query, fragment or credentials.
+pub fn endpoint(flag: &str, base: &str, suffix: &str) -> Res<reqwest::Url> {
+    let plain = |u: &reqwest::Url| {
+        matches!(u.scheme(), "http" | "https") && u.query().is_none() && u.fragment().is_none() && u.username().is_empty() && u.password().is_none()
+    };
+    let base = base.trim_end_matches('/');
+    let full = if base.ends_with(suffix) { base.to_string() } else { format!("{base}{suffix}") };
+    // The URL is not repeated: what was refused may be a credential in it.
+    reqwest::Url::parse(&full)
+        .ok()
+        .filter(plain)
+        .ok_or_else(|| usage(format_args!("{flag}: expected an http:// or https:// URL without a query or credentials")))
+}
+
 /// `anchor.failed`: anchoring an epoch of the ledger failed (`reason` is
-/// the anchor kind, `rfc3161` or `rekor`; `ledger_seq` the epoch's last
-/// entry). The error text is not in the event: stderr has it.
+/// the anchor kind, `rfc3161` or `rekor`), or the witness refused it
+/// (`witness_conflict`). `ledger_seq` is the epoch's last entry. The error
+/// text is not in the event: stderr has it.
 pub fn anchor_failed(release: &ReleaseInfo, kind: &str, last_seq: u64) -> GateEvent {
     let mut e = GateEvent::new(EventKind::AnchorFailed, kind, None, None, release.policy_digest.as_deref());
     e.release = Some(release.name.clone());

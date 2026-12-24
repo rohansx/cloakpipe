@@ -95,9 +95,29 @@
           "minLength": 1
         },
         "approvers": {
-          "description": "Free-form routes for an approval broker (e.g. slack:#support-leads), reported in the approval_required refusal with the call fingerprint.",
-          "type": "array",
-          "items": { "type": "string", "minLength": 1 }
+          "description": "Free-form routes for an approval broker (e.g. slack:#support-leads), reported in the approval_required refusal with the call fingerprint. Or {from, count}: how many different approver keys must sign, and which.",
+          "oneOf": [
+            { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["from"],
+              "properties": {
+                "from": {
+                  "description": "Either approver key ids (ed25519:<16 hex>), the only keys that may sign, or groups (slack:#support-leads), where any trusted approver key may. Not both.",
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "type": "string", "minLength": 1 }
+                },
+                "count": {
+                  "description": "How many different approver keys must sign (default 1). At most the number of key ids in from.",
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          ]
         },
         "ttl": {
           "description": "The longest validity window (notAfter - approvedAt) a receipt may carry, e.g. 15m, 1h30m, 1d.",

@@ -581,7 +581,7 @@ fn address(flag: &str, addr: &str) -> Res<std::net::SocketAddr> {
 }
 
 /// The secret a file holds, trimmed; an empty one is refused.
-fn secret_file(flag: &str, path: &Path) -> Res<String> {
+pub(crate) fn secret_file(flag: &str, path: &Path) -> Res<String> {
     let secret = read(path)?.trim().to_string();
     if secret.is_empty() {
         return Err(usage(format_args!("{flag} {}: the file is empty", path.display())));

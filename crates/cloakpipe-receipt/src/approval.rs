@@ -151,6 +151,14 @@ pub fn sign_approval(fingerprint: &ToolCallFingerprint, a: &Approval, key: &Sign
     dsse::sign(&approval_statement(fingerprint, a), key, keyid)
 }
 
+/// What an envelope says it approves: the fingerprint (hex) and the approval.
+/// Nothing is verified: only for finding a receipt, never for trusting one.
+pub fn read_unverified(envelope: &Envelope) -> Option<(String, Approval)> {
+    let statement: Value = serde_json::from_slice(&BASE64_STANDARD.decode(&envelope.payload).ok()?).ok()?;
+    let hex = statement.pointer("/subject/0/digest/sha256")?.as_str()?.to_string();
+    Some((hex, Approval::deserialize(statement.get("predicate")?).ok()?))
+}
+
 /// Verify a receipt against the call in `check` (see the module contract).
 /// Returns the approval it carries.
 pub fn verify_approval(envelope: &Envelope, check: &ApprovalCheck) -> Result<Approval, ApprovalError> {

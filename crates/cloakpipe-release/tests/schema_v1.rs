@@ -69,6 +69,11 @@ fn schema_rejects_what_the_loader_rejects() {
         ("negative max_len", Box::new(|m| m["tools"]["send_email"]["args"]["body"]["max_len"] = json!(-1))),
         ("empty one_of_context", Box::new(|m| m["tools"]["send_email"]["args"]["to"]["one_of_context"] = json!([]))),
         ("approvers not strings", Box::new(|m| m["tools"]["issue_refund"]["approval"]["approvers"] = json!([1]))),
+        ("a quorum of zero", Box::new(|m| m["tools"]["issue_refund"]["approval"]["approvers"] = json!({"from": ["g"], "count": 0}))),
+        ("a quorum from nobody", Box::new(|m| m["tools"]["issue_refund"]["approval"]["approvers"] = json!({"from": [], "count": 1}))),
+        ("a quorum without from", Box::new(|m| m["tools"]["issue_refund"]["approval"]["approvers"] = json!({"count": 2}))),
+        ("a quorum naming one twice", Box::new(|m| m["tools"]["issue_refund"]["approval"]["approvers"] = json!({"from": ["g", "g"], "count": 2}))),
+        ("unknown quorum key", Box::new(|m| m["tools"]["issue_refund"]["approval"]["approvers"] = json!({"from": ["g"], "min": 2}))),
         ("unknown approval key", Box::new(|m| m["tools"]["issue_refund"]["approval"]["expires"] = json!("15m"))),
         ("malformed ttl", Box::new(|m| m["tools"]["issue_refund"]["approval"]["ttl"] = json!("15 minutes"))),
         ("show not a list", Box::new(|m| m["tools"]["issue_refund"]["approval"]["show"] = json!("amount"))),
@@ -87,6 +92,17 @@ fn schema_rejects_what_the_loader_rejects() {
         let base_dir = root().join("crates/cloakpipe-release/testdata/v1");
         assert!(cloakpipe_release::v1::Manifest::parse_str(&src, &base_dir).is_err(), "the loader accepts: {what}");
     }
+}
+
+#[test]
+fn schema_accepts_a_quorum() {
+    let v = schema();
+    let mut doc = yaml("crates/cloakpipe-release/testdata/v1/support.manifest.yaml");
+    doc["tools"]["issue_refund"]["approval"]["approvers"] = json!({"from": ["slack:#support-leads"], "count": 2});
+    let errors: Vec<String> = v.iter_errors(&doc).map(|e| e.to_string()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let src = serde_yaml::to_string(&doc).unwrap();
+    assert!(cloakpipe_release::v1::Manifest::parse_str(&src, &root().join("crates/cloakpipe-release/testdata/v1")).is_ok());
 }
 
 #[test]

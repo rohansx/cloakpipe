@@ -11,12 +11,12 @@ categories = ["development-tools"]
 description = "MCP tool-call gate for CloakPipe: contract checks, approvals, side-effect tracking and evidence on every tools/call"
 
 [dependencies]
-cloakpipe-core = { path = "../cloakpipe-core", version = "0.16.0" }
-cloakpipe-gate = { path = "../cloakpipe-gate", version = "0.16.0" }
-cloakpipe-ledger = { path = "../cloakpipe-ledger", version = "0.16.0" }
-cloakpipe-release = { path = "../cloakpipe-release", version = "0.16.0" }
-cloakpipe-receipt = { path = "../cloakpipe-receipt", version = "0.16.0" }
-cloakpipe-policy = { path = "../cloakpipe-policy", version = "0.16.0" }
+cloakpipe-core = { path = "../cloakpipe-core", version = "0.17.0" }
+cloakpipe-gate = { path = "../cloakpipe-gate", version = "0.17.0" }
+cloakpipe-ledger = { path = "../cloakpipe-ledger", version = "0.17.0" }
+cloakpipe-release = { path = "../cloakpipe-release", version = "0.17.0" }
+cloakpipe-receipt = { path = "../cloakpipe-receipt", version = "0.17.0" }
+cloakpipe-policy = { path = "../cloakpipe-policy", version = "0.17.0" }
 chrono = { workspace = true }
 rmcp = { workspace = true }
 # MCP over HTTP (Streamable HTTP): the listener and the upstream client.

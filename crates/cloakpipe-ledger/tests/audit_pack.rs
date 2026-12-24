@@ -112,3 +112,17 @@ fn an_empty_range_is_an_error() {
     let r = PackRange { since: Some(at(100)), until: None };
     assert!(matches!(export_pack(&s, &k, &r, at(200)), Err(ExportError::Empty)));
 }
+
+#[test]
+fn every_export_carries_every_recorded_conflict() {
+    let (_d, mut s, k) = ledger();
+    s.set_epoch_witness(0, Err("2026-10-01T13:00:00Z".into())).unwrap();
+    let trust = cloakpipe_verify::gate_pack::PackTrust { gate_keys: vec![k.public_key()], ..Default::default() };
+    // All of it, only epoch 1, and only the tail.
+    for (since, epochs) in [(None, vec![0, 1]), (Some(at(5)), vec![1]), (Some(at(9)), vec![])] {
+        let pack = export_pack(&s, &k, &PackRange { since, until: None }, at(60)).unwrap();
+        assert_eq!((&pack.epochs, &pack.witness_conflicts), (&epochs, &vec![0]));
+        let report = cloakpipe_verify::gate_pack::verify_pack(&pack.tar, &trust).render();
+        assert!(report.contains("epoch 0: the witness refused it at 2026-10-01T13:00:00Z") && report.contains("result: FAIL"), "{report}");
+    }
+}

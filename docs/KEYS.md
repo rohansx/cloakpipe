@@ -94,6 +94,8 @@ trusted gate key`), as they should.
 - Rotate on a schedule (for example, monthly) and whenever someone who could
   read the key file leaves. Publish each public key with the dates it was in
   use.
+- With a ledger witness, rotate after the last epoch is witnessed: epochs of an
+  earlier key cannot be witnessed later ([ANCHORING.md](ANCHORING.md#a-witness)).
 - The argument-fingerprint key changes with the gate key, so the same call
   before and after a rotation has different `args_fingerprint` values.
 - Keep old private keys only as long as you need to answer "was this entry
@@ -136,7 +138,8 @@ upstream received: issue_refund {"amount": 350, "ticket_id": "T-1042"}
 ```
 
 - One key per person (or per approving system), so a receipt says who
-  approved. `--approver-key` is repeatable.
+  approved. `--approver-key` is repeatable. To need more than one of them,
+  see [several approvers](MANIFEST.md#several-approvers).
 - To revoke an approver, remove their key from `--approver-key` and restart
   the gate. Receipts they already signed stop verifying at once; there is no
   revocation list.
@@ -173,6 +176,7 @@ evidence itself:
 |---|---|---|
 | RFC 3161 TSA roots | the freetsa.org and DigiCert roots built into `cloakpipe-verify` (`crates/cloakpipe-verify/trust/`) | `--tsa-root <pem>` on `mcp-proxy` and on `verify` |
 | Rekor public key | rekor.sigstore.dev's key, built in | `--rekor-key <pem>` on `mcp-proxy` and on `verify` |
+| Ledger witness public keys | none: countersignatures are then not checked | `--witness-key <file>` on `mcp-proxy` and on `verify` ([ANCHORING.md](ANCHORING.md#a-witness)) |
 
 Auditors should compare the fingerprints of these roots with the ones the
 services publish, out of band, rather than trust the copy in a binary the

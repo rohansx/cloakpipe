@@ -324,10 +324,12 @@ fn decisions(args: &[String]) -> Result<ExitCode> {
 }
 
 /// `pack AUDIT-PACK.tar [--key HEX|KEYFILE]... [--tsa-root PEM]
-/// [--rekor-key PEM] [--clock-skew-secs N] [--require-anchors]`.
+/// [--rekor-key PEM] [--clock-skew-secs N] [--require-anchors]
+/// [--witness-key FILE]... [--require-witness]`.
 fn gate_pack(args: &[String]) -> Result<ExitCode> {
     use cloakpipe_verify::gate_pack::{verify_pack, PackTrust};
     let (mut file, mut keys, mut tsa_root, mut rekor_key, mut skew, mut require) = (None, Vec::new(), None, None, None, false);
+    let (mut witness_keys, mut require_witness) = (Vec::new(), false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -338,6 +340,13 @@ fn gate_pack(args: &[String]) -> Result<ExitCode> {
                 skew = Some(it.next().and_then(|v| v.parse::<i64>().ok()).context("--clock-skew-secs needs a number")?)
             }
             "--require-anchors" => require = true,
+            "--witness-key" => {
+                let p = it.next().context("--witness-key needs a key file")?;
+                let src = std::fs::read_to_string(p).with_context(|| format!("reading {p}"))?;
+                let keys = cloakpipe_verify::witness::keys_from_json(&src).map_err(|e| anyhow::anyhow!("--witness-key {p}: {e}"))?;
+                witness_keys.extend(keys);
+            }
+            "--require-witness" => require_witness = true,
             flag if flag.starts_with("--") => anyhow::bail!("unexpected argument `{flag}`"),
             path if file.is_none() => file = Some(path.to_string()),
             extra => anyhow::bail!("unexpected argument `{extra}` (one pack at a time)"),
@@ -350,6 +359,11 @@ fn gate_pack(args: &[String]) -> Result<ExitCode> {
     let mut trust = PackTrust::from_pem(tsa_pem.as_deref(), rekor_pem.as_deref()).map_err(anyhow::Error::msg)?;
     trust.gate_keys = keys;
     trust.require_anchors = require;
+    if require_witness && witness_keys.is_empty() {
+        anyhow::bail!("--require-witness needs --witness-key FILE (the key to check countersignatures with)");
+    }
+    trust.witness_keys = witness_keys;
+    trust.require_witness = require_witness;
     if let Some(s) = skew {
         trust.clock_skew_secs = s;
     }
@@ -492,6 +506,7 @@ USAGE:
       publicKey). Repeat --key for rotated keys. Offline.
   cloakpipe-verify pack <audit-pack.tar> [--key HEX|KEYFILE]... [--tsa-root PEM] [--rekor-key PEM]
                         [--clock-skew-secs N] [--require-anchors]
+                        [--witness-key FILE]... [--require-witness]
   cloakpipe-verify <audit-pack.tar> ...
       Verify a gate audit pack (cloakpipe ledger export): the signed pack
       manifest, every decision entry (chain, per-entry signatures), the
@@ -499,8 +514,10 @@ USAGE:
       denials, approvals and side effects it records. --key pins the gate
       key (otherwise the pack's own key is used, and the report says so).
       Without --tsa-root / --rekor-key the public freetsa.org + DigiCert
-      roots and the rekor.sigstore.dev key are used. Offline; exits 1 on
-      any failure or gap.
+      roots and the rekor.sigstore.dev key are used. --witness-key checks
+      the countersignatures of a ledger witness (its published keys, or a
+      key file); --require-witness fails when an epoch has none. Offline;
+      exits 1 on any failure or gap.
   cloakpipe-verify release-pack <pack.json> --trust KEYFILE [--ledger-trust KEYFILE]
                                 [--cert-trust KEYFILE] [--now RFC3339] [--json]
       Verify a release audit pack (docs/legacy/AUDIT_PACK.md). Each role

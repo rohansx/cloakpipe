@@ -230,6 +230,22 @@ certification) around an in-toto Statement:
 
 `approver` is the keyid of the signing key.
 
+When the manifest asks for [several approvers](MANIFEST.md#several-approvers),
+each runs `cloakpipe approve` with their own key. The receipts go to
+`approvals/<fingerprint hex>.<16 hex of the key id>.approval.json`, one per
+approver, and must name the same operation: `approve` joins the latest round
+of receipts in `--out` while it is open. Once `count` approvers have signed
+it (the call may have run), or one of its receipts has expired, the next
+approval starts a new round, which needs `count` approvals of its own.
+Approvers who do not share that directory agree on an id and pass it with
+`--operation-id`. A key the manifest's `from` does not list is refused.
+
+`approve` sees only the receipts in `--out`. It cannot tell whether a call
+ran, nor see a receipt that was deleted or is on another machine, so it may
+join a round one of whose receipts is gone. `--operation-id` is taken as
+given: never reuse the id of an earlier round, because its unexpired
+receipts count again.
+
 ### Running the gate with approvals
 
 ```bash
@@ -264,12 +280,21 @@ No file means `approval_required`. A file that fails any check is
 which is `approval_expired`. A task context with no `taskId` cannot match any
 receipt: `task_context_missing`.
 
+For a call that needs several approvers, the gate reads each eligible key's
+file and the plain one, checks every receipt as above, and counts the
+different keys among those that verify and share one `operationId`. Fewer
+than `count` is `approval_required`, or `approval_invalid` if a receipt there
+does not verify. An expired receipt only does not count. A denial holds over
+any number of approvals.
+
 ### What the ledger records
 
 On an approved call, the decision entry carries
 `approval: "sha256:<hex of the receipt file bytes>"` and
 `operation_id: <the receipt's operationId>`. The receipt itself stays with the
-operator: an auditor holding it hashes the file and finds the entry. The
+operator: an auditor holding it hashes the file and finds the entry. When
+several approvers signed, `approvals` lists every receipt's digest and
+`approval` is the first. The
 ledger never holds the arguments or their raw fingerprint (only the keyed
 `args_fingerprint`, see [below](#the-decision-ledger)). A call refused for
 want of a receipt is recorded with `decision: require_approval`.
@@ -692,3 +717,7 @@ rekor.sigstore.dev key). It reports as **gaps** a missing epoch number,
 entries no epoch covers before or between epochs, and an epoch with no
 anchor. Entries after the last epoch are listed as `unanchored` and fail
 only with `--require-anchors`. Any failure or gap exits 1.
+
+With `--witness URL` another party countersigns each epoch, so that the
+operator cannot replace the ledger with a rewritten one unnoticed; `verify
+--witness-key FILE` checks it, apart from the anchors ([ANCHORING.md](ANCHORING.md#a-witness)).

@@ -153,7 +153,7 @@ pub fn configured_servers(home: &Path) -> Vec<Server> {
 
 /// A name like `GITHUB_TOKEN`, `apiKey` or `Authorization`: matched by
 /// word, so `CODEX_CLI_PATH` is not a `PAT`.
-fn looks_secret(name: &str) -> bool {
+pub(crate) fn looks_secret(name: &str) -> bool {
     let mut words = Vec::new();
     let mut cur = String::new();
     for c in name.chars() {

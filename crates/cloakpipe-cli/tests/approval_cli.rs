@@ -363,3 +363,111 @@ fn approval_flags_must_come_together_and_need_a_manifest() {
         assert!(r.seen.is_none(), "{flags:?}: the upstream must not start");
     }
 }
+
+/// Two people approve on the command line: each writes a receipt of their
+/// own, for the same operation, and the gate needs both.
+#[test]
+fn two_approvers_sign_the_same_call_with_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let keys: Vec<(String, String)> = ["dana", "eve", "mallory"]
+        .iter()
+        .map(|who| {
+            let file = p(d, &format!("{who}.json"));
+            let public: Value = serde_json::from_str(&run_ok(d, &["release", "keygen", "--out", &file])).unwrap();
+            (file, public["keyid"].as_str().unwrap().to_string())
+        })
+        .collect();
+    let manifest = p(d, "cloakpipe.manifest.yaml");
+    std::fs::write(
+        &manifest,
+        format!(
+            "release: r\nversion: \"1\"\ntools:\n  crm.patch:\n    args: {{ n: {{ type: integer }} }}\n    \
+             approval: {{ approvers: {{ from: [\"{}\", \"{}\"], count: 2 }}, ttl: 15m }}\n",
+            keys[0].1, keys[1].1
+        ),
+    )
+    .unwrap();
+    let task = write_json(d, "task.json", &json!({"taskId": "t-1"}));
+    let args_file = write_json(d, "args.json", &json!({"n": 1}));
+    let out = p(d, "approvals");
+    let approve = |key: &str| {
+        cli(d, &["approve", "--manifest", &manifest, "--tool", "crm.patch", "--args", &args_file, "--task-context", &task, "--key", key, "--out", &out])
+    };
+    let run = || {
+        let flags = ["--manifest", &manifest, "--task-context", &task, "--approvals", &out, "--approver-key", &keys[0].0, "--approver-key", &keys[1].0];
+        proxy(d, &flags, &[call(1, json!({"n": 1}))])
+    };
+    let (code, first, err) = approve(&keys[0].0);
+    assert_eq!(code, 0, "{err}");
+    let first: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["required"], 2, "{first}");
+    assert_eq!(refusal(&run().msgs, 1).as_deref(), Some("approval_required"), "one of two");
+
+    let (code, _, err) = approve(&keys[2].0);
+    assert!(code == 1 && err.contains("may not approve"), "{code} {err}");
+
+    let second: Value = serde_json::from_str(&approve(&keys[1].0).1).unwrap();
+    assert_eq!(second["operationId"], first["operationId"], "both approve one operation");
+    assert_ne!(second["receipt"], first["receipt"]);
+    let r = run();
+    assert_eq!(refusal(&r.msgs, 1), None, "{:?} {}", r.msgs, r.err);
+    let entry = r.ledger.iter().find(|e| e.approval.is_some()).expect("recorded");
+    let mut recorded = entry.approvals.clone().expect("both receipts");
+    let mut digests = vec![first["digest"].as_str().unwrap().to_string(), second["digest"].as_str().unwrap().to_string()];
+    recorded.sort();
+    digests.sort();
+    assert_eq!(recorded, digests);
+
+    // With one of the two keys the gate could never let a call through.
+    let r = proxy(d, &["--manifest", &manifest, "--task-context", &task, "--approvals", &out, "--approver-key", &keys[0].0], &[]);
+    assert!(r.code == 2 && r.err.contains("needs 2 different approvers"), "{} {}", r.code, r.err);
+}
+
+/// A round of approvals that is complete (its call may have run) or has an
+/// expired receipt is over: the next approval starts another, and never adds
+/// up with a receipt left from it.
+#[test]
+fn a_new_approval_does_not_join_a_finished_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let keygen = |who: &str| {
+        let file = p(d, &format!("{who}.json"));
+        let public: Value = serde_json::from_str(&run_ok(d, &["release", "keygen", "--out", &file])).unwrap();
+        (file, public["keyid"].as_str().unwrap().to_string())
+    };
+    let [dana, eve, finn] = ["dana", "eve", "finn"].map(keygen);
+    let manifest = p(d, "cloakpipe.manifest.yaml");
+    let src = format!(
+        "release: r\nversion: \"1\"\ntools:\n  crm.patch:\n    args: {{ n: {{ type: integer }} }}\n    \
+         approval: {{ approvers: {{ from: [\"{}\", \"{}\", \"{}\"], count: 2 }}, ttl: 1h }}\n",
+        dana.1, eve.1, finn.1
+    );
+    std::fs::write(&manifest, src).unwrap();
+    let task = write_json(d, "task.json", &json!({"taskId": "t-1"}));
+    let args_file = write_json(d, "args.json", &json!({"n": 1}));
+    // `who` approves at 12:`minute`, for `expires`, into `out`: the operation.
+    let approve = |out: &str, who: &(String, String), minute: u32, expires: &str| -> String {
+        let (out, now) = (p(d, out), format!("2026-10-27T12:{minute:02}:00Z"));
+        let r = run_ok(d, &[
+            "approve", "--manifest", &manifest, "--tool", "crm.patch", "--args", &args_file, "--task-context", &task,
+            "--key", &who.0, "--out", &out, "--now", &now, "--expires", expires,
+        ]);
+        serde_json::from_str::<Value>(&r).unwrap()["operationId"].as_str().unwrap().to_string()
+    };
+
+    // Complete: the call may have run.
+    let a = approve("complete", &dana, 0, "30m");
+    assert_eq!(approve("complete", &eve, 1, "30m"), a);
+    let b = approve("complete", &finn, 2, "30m");
+    assert_ne!(b, a, "a finished round is not joined");
+    assert_eq!(approve("complete", &dana, 3, "30m"), b, "the new round is");
+
+    // Partly expired; then its expired receipt is replaced and expires too.
+    let a = approve("expired", &dana, 0, "5m");
+    assert_eq!(approve("expired", &eve, 1, "50m"), a);
+    let b = approve("expired", &dana, 10, "5m");
+    assert_ne!(b, a, "a receipt of the round has expired");
+    let c = approve("expired", &finn, 20, "5m");
+    assert!(c != a && c != b, "eve's receipt is left over from the first round");
+}

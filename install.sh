@@ -11,7 +11,7 @@
 #   curl -fsSL https://cloakpipe.co/install.sh -o install.sh; less install.sh; sh install.sh
 #
 # Options:      --dry-run (or CLOAKPIPE_DRY_RUN=1), --help
-# Environment:  CLOAKPIPE_VERSION      release to install, e.g. 0.16.0 or v0.16.0 (default: latest)
+# Environment:  CLOAKPIPE_VERSION      release to install, e.g. 0.17.0 or v0.17.0 (default: latest)
 #               CLOAKPIPE_INSTALL_DIR  where the binary goes (default: $HOME/.local/bin)
 set -eu
 
@@ -33,7 +33,7 @@ main() {
         say "Usage: install.sh [--dry-run] [--help]"
         say "Installs the cloakpipe binary from $REPO/releases."
         say "  --dry-run               print what would happen; download and install nothing"
-        say "  CLOAKPIPE_VERSION       release to install, e.g. 0.16.0 (default: latest)"
+        say "  CLOAKPIPE_VERSION       release to install, e.g. 0.17.0 (default: latest)"
         say "  CLOAKPIPE_INSTALL_DIR   where the binary goes (default: \$HOME/.local/bin)"
         return 0 ;;
       *) die "unknown option: $arg (try --help)" ;;

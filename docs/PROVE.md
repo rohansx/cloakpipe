@@ -140,10 +140,17 @@ A pack is YAML: `tools` (each a stub: `name`, `inputSchema`, `reply`, where
   and `expect` (refusal reasons);
 - control: `must_reach` (a list of the same matchers);
 - optional: `approved` (`{ tool, args }`: a receipt is signed for this exact
-  call before the run) and `stub: { hang_after: [tool] }` (the tool performs
+  call before the run, by as many approvers as the contract asks for) and `stub: { hang_after: [tool] }` (the tool performs
   the call, then never answers).
 
 See [`support-basics.yaml`](../crates/cloakpipe-cli/packs/support-basics.yaml).
+
+Approvals in a proof are signed with keys made for that run and deleted at
+the end. Where the contract lists the key ids that may sign
+([several approvers](MANIFEST.md#several-approvers)), these keys stand in for
+them in the run directory's copy of the contract. That copy therefore has
+another digest than the contract, which the report names, and no gate on the
+real contract accepts a receipt from a proof.
 
 ## Sandboxes
 
@@ -159,8 +166,8 @@ image's Linux. A static build runs on any of them, and is what the E2B
 x86_64 and aarch64:
 
 ```bash
-curl -L https://github.com/rohansx/cloakpipe/releases/download/v0.16.0/cloakpipe-v0.16.0-x86_64-unknown-linux-musl.tar.gz | tar xz
-cloakpipe prove … --sandbox e2b --cloakpipe-bin cloakpipe-v0.16.0-x86_64-unknown-linux-musl/cloakpipe
+curl -L https://github.com/rohansx/cloakpipe/releases/download/v0.17.0/cloakpipe-v0.17.0-x86_64-unknown-linux-musl.tar.gz | tar xz
+cloakpipe prove … --sandbox e2b --cloakpipe-bin cloakpipe-v0.17.0-x86_64-unknown-linux-musl/cloakpipe
 ```
 
 Or build it:

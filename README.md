@@ -48,7 +48,7 @@ decision.
 curl -fsSL https://cloakpipe.co/install.sh | sh
 ```
 
-Or `cargo install --locked cloakpipe-cli@0.16.0`. Docker and build options
+Or `cargo install --locked cloakpipe-cli@0.17.0`. Docker and build options
 are in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Quickstart
@@ -65,7 +65,7 @@ gate:
 </p>
 
 ```bash
-git clone --branch v0.16.0 https://github.com/rohansx/cloakpipe && cd cloakpipe
+git clone --branch v0.17.0 https://github.com/rohansx/cloakpipe && cd cloakpipe
 ```
 
 <!-- check-docs: run quickstart cwd=examples/support-agent -->
@@ -154,7 +154,7 @@ The full list is in the [threat model](docs/THREAT_MODEL.md).
 | Manifest and Cedar policy | [MANIFEST](docs/MANIFEST.md) · [POLICY](docs/POLICY.md) |
 | Sessions, budgets, HTTP | [SESSIONS](docs/SESSIONS.md) · [HTTP](docs/HTTP.md) |
 | Approvals and events | [APPROVALS](docs/APPROVALS.md) · [EVENTS](docs/EVENTS.md) |
-| Drafting a contract, attack proof | [INFER](docs/INFER.md) · [AUDIT](docs/AUDIT.md) · [PROVE](docs/PROVE.md) |
+| Drafting a contract, attack proof | [INFER](docs/INFER.md) · [DISCOVER](docs/DISCOVER.md) · [AUDIT](docs/AUDIT.md) · [PROVE](docs/PROVE.md) |
 | Ledger, anchoring, keys | [ACTION_BOUNDARY](docs/ACTION_BOUNDARY.md) · [ANCHORING](docs/ANCHORING.md) · [KEYS](docs/KEYS.md) |
 | Threat model | [THREAT_MODEL](docs/THREAT_MODEL.md) |
 | Examples | [support-agent](examples/support-agent) · [meta-agent](examples/meta-agent) · [filesystem](examples/filesystem) · [claude-code-hook](examples/claude-code-hook) |
