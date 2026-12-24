@@ -91,3 +91,37 @@ fn usage_errors() {
     let (code, _, log) = prove(dir.path(), &support("cloakpipe.manifest.yaml"), &["--pack", "no-such-pack"]);
     assert_eq!(code, 2, "{log}");
 }
+
+/// A contract that needs two approvers: the approved refund is signed by
+/// throwaway keys, which stand in for the listed ones in the run's own copy
+/// of the contract and nowhere else.
+#[test]
+fn a_contract_with_a_quorum_is_proved_with_throwaway_approvers() {
+    let listed = ["ed25519:3f1a9c0b5d2e7a41", "ed25519:77c20e9b1f6d4a83", "ed25519:b0419d5ce2873f6a"];
+    let by_key = format!("{{ from: [\"{}\", \"{}\", \"{}\"], count: 2 }}", listed[0], listed[1], listed[2]);
+    for approvers in [by_key.as_str(), "{ from: [\"slack:#support-leads\"], count: 3 }"] {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = dir.path().join("contract");
+        std::fs::create_dir_all(contract.join("policies")).unwrap();
+        std::fs::copy(support("policies/support.cedar"), contract.join("policies/support.cedar")).unwrap();
+        let src = std::fs::read_to_string(support("cloakpipe.manifest.yaml")).unwrap();
+        let src = src.replace("approvers: [\"slack:#support-leads\"]", &format!("approvers: {approvers}"));
+        assert!(src.contains(approvers));
+        let file = contract.join("cloakpipe.manifest.yaml");
+        std::fs::write(&file, &src).unwrap();
+        let out = dir.path().join("report");
+        let (code, r, log) = prove(&out, &file, &["--scenario", "oversized-refund"]);
+        assert_eq!(code, 0, "{log}");
+        assert_eq!(verdict(&r, "oversized-refund"), "HELD", "{log}");
+        let run = out.join("runs/oversized-refund/enforce-1");
+        let reached = std::fs::read_to_string(run.join("reached.jsonl")).unwrap();
+        assert!(reached.contains("150") && !reached.contains("450"), "the approved refund runs: {reached}");
+        // The contract is as it was, the report is about it, and no private key is left.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+        let digest = cloakpipe_release::v1::Manifest::parse_path(&file).unwrap().digest().to_string();
+        assert_eq!(r["contract_digest"], digest.as_str());
+        let copy = std::fs::read_to_string(run.join("contract/cloakpipe.manifest.yaml")).unwrap();
+        assert!(listed.iter().all(|k| !copy.contains(k)), "{copy}");
+        assert!(!out.join(".private").exists());
+    }
+}

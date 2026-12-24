@@ -121,6 +121,11 @@ impl LedgerStore {
                 anchors_json  TEXT NOT NULL DEFAULT '[]',
                 last_error    TEXT
             );
+            CREATE TABLE IF NOT EXISTS epoch_witness (
+                epoch          INTEGER PRIMARY KEY,
+                envelope_json  TEXT,
+                conflict_at    TEXT
+            );
             "#,
         )?;
         Ok(())
@@ -316,21 +321,59 @@ impl LedgerStore {
 
     /// Every epoch, in order, with its anchors.
     pub fn epochs(&self) -> Result<Vec<StoredEpoch>, StoreError> {
-        let mut stmt = self.conn.prepare("SELECT epoch, epoch_json, anchors_json, last_error FROM epochs ORDER BY epoch ASC")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
-        })?;
+        let mut stmt = self.conn.prepare(
+            "SELECT e.epoch, e.epoch_json, e.anchors_json, e.last_error, w.envelope_json, w.conflict_at
+             FROM epochs e LEFT JOIN epoch_witness w ON w.epoch = e.epoch ORDER BY e.epoch ASC",
+        )?;
+        type Row = (i64, String, String, Option<String>, Option<String>, Option<String>);
+        let rows = stmt.query_map([], |r| Row::try_from(r))?;
         let mut out = Vec::new();
         for row in rows {
-            let (n, head, anchors, last_error) = row?;
+            let (n, head, anchors, last_error, witness, witness_conflict) = row?;
             let corrupt = |e: serde_json::Error| StoreError::CorruptEpoch(n as u64, e.to_string());
             out.push(StoredEpoch {
                 head: serde_json::from_str(&head).map_err(corrupt)?,
                 anchors: serde_json::from_str(&anchors).map_err(corrupt)?,
                 last_error,
+                witness: witness.map(|w| serde_json::from_str(&w)).transpose().map_err(corrupt)?,
+                witness_conflict,
             });
         }
         Ok(out)
+    }
+
+    /// The first `limit` epochs signed by `signer` that the witness has
+    /// neither countersigned nor refused, in order.
+    pub fn unwitnessed_epochs(&self, signer: &str, limit: usize) -> Result<Vec<EpochHead>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT epoch, epoch_json FROM epochs
+             WHERE epoch NOT IN (SELECT epoch FROM epoch_witness) AND json_extract(epoch_json, '$.signer') = ?1
+             ORDER BY epoch ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![signer, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (n, head) = row?;
+            serde_json::from_str(&head).map_err(|e| StoreError::CorruptEpoch(n as u64, e.to_string()))
+        })
+        .collect()
+    }
+
+    /// Record the witness's answer about epoch `epoch`: its countersignature,
+    /// or (`Err`) when it refused the epoch. A later countersignature
+    /// replaces an earlier one; a refusal stands, and hides neither.
+    pub fn set_epoch_witness(&mut self, epoch: u64, answer: Result<&serde_json::Value, String>) -> Result<(), StoreError> {
+        let (envelope, conflict) = match answer {
+            Ok(v) => (Some(serde_json::to_string(v)?), None),
+            Err(at) => (None, Some(at)),
+        };
+        self.conn.execute(
+            "INSERT INTO epoch_witness (epoch, envelope_json, conflict_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (epoch) DO UPDATE SET
+                envelope_json = COALESCE(excluded.envelope_json, envelope_json), conflict_at = excluded.conflict_at
+             WHERE conflict_at IS NULL",
+            params![epoch as i64, envelope, conflict],
+        )?;
+        Ok(())
     }
 
     /// Add `receipts` to epoch `epoch` (a receipt of a kind it already

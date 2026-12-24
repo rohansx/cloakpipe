@@ -65,6 +65,13 @@ impl EpochHead {
         out
     }
 
+    /// What a witness countersigns about this epoch (`cloakpipe.witness/v1`,
+    /// see [`cloakpipe_verify::witness`]). `None` for an inconsistent head, or
+    /// when `ledger_key` is not its signer's.
+    pub fn witness_claims(&self, ledger_key: &[u8; 32]) -> Option<serde_json::Map<String, Value>> {
+        cloakpipe_verify::witness::claims(&serde_json::to_value(self).ok()?, ledger_key)
+    }
+
     /// How receipts name this epoch: `epoch-<n>`.
     pub fn id(&self) -> String {
         format!("epoch-{}", self.epoch)
@@ -91,6 +98,11 @@ pub struct StoredEpoch {
     pub head: EpochHead,
     pub anchors: Vec<ExternalReceipt>,
     pub last_error: Option<String>,
+    /// The witness's countersignature (a DSSE envelope).
+    pub witness: Option<Value>,
+    /// When the witness refused the epoch as contradicting one it had
+    /// countersigned (RFC 3339).
+    pub witness_conflict: Option<String>,
 }
 
 impl StoredEpoch {

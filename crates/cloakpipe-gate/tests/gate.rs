@@ -527,7 +527,7 @@ mod approvals {
         let expected: [u8; 32] = Sha256::digest(&bytes).into();
         assert_eq!(
             auth.approval,
-            Some(ApprovedCall { receipt_digest: expected, operation_id: "op-7f3a".into(), fingerprint: fp(&args()) })
+            Some(ApprovedCall { receipt_digest: expected, co_receipts: vec![], operation_id: "op-7f3a".into(), fingerprint: fp(&args()) })
         );
         assert_eq!(g.check("crm.patch", Some(&args()), NOW), Ok(()));
     }

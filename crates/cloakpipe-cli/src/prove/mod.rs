@@ -172,7 +172,7 @@ fn run_inner(a: &ProveArgs) -> Res<i32> {
 
     let mut sandbox = sandbox::backend(&a.sandbox, &exe, agent.image.as_deref(), agent.template.as_deref(), &out).map_err(usage)?;
     sandbox.prepare(&agent.dir, agent.setup.as_deref()).map_err(invalid)?;
-    let setup = run::Setup { exe: &exe, contract: &contract, policy: policy.as_deref(), agent: &agent, pack: &pack, private: &private };
+    let setup = run::Setup { exe: &exe, contract: &contract, manifest: &manifest, policy: policy.as_deref(), agent: &agent, pack: &pack, private: &private };
 
     let mut jobs = Vec::new();
     for s in &pack.scenarios {

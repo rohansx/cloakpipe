@@ -11,7 +11,8 @@
 //! entries.jsonl                 decision entries (cloakpipe.decision/v1)
 //! gate.pub.json                 {"keyid", "publicKey"} of the gate signing key
 //! manifests.json                {"releases", "policy_versions", "policy_digests"}
-//! anchors/epoch-<n>.json        {"epoch": <cloakpipe.epoch/v1 head>, "anchors": [...]}
+//! anchors/epoch-<n>.json        {"epoch": <cloakpipe.epoch/v1 head>, "anchors": [...]}, and
+//!                               "witness" (a DSSE envelope) when countersigned
 //! ```
 //!
 //! Checks:
@@ -33,6 +34,14 @@
 //!   inclusion proof under the trusted log key. Neither the head's
 //!   `sealed_at` nor any of its entries may be stamped later than an
 //!   anchor's time (plus the allowed clock skew).
+//! - **witness**, with [`PackTrust::witness_keys`]: each countersignature
+//!   ([`crate::witness`]) verifies under one of the keys and states this
+//!   epoch's number, digests, entry count and the public key it is signed by; the times are held
+//!   against it as against an anchor. It is not an anchor: an epoch with a
+//!   valid one and no anchor is listed as such, and fails with
+//!   [`PackTrust::require_anchors`]. A refusal by the
+//!   witness (`witness_conflicts` in `pack.json`, of any epoch of the
+//!   ledger) fails always.
 //! - **gaps**: a missing epoch number, entries no epoch covers before or
 //!   between epochs, an epoch without any anchor. Entries after the last
 //!   epoch are reported as the unanchored tail; they fail only with
@@ -67,8 +76,15 @@ pub struct PackTrust {
     pub rekor_key: Option<RekorKey>,
     /// How far an entry or seal time may run ahead of an anchor's time.
     pub clock_skew_secs: i64,
-    /// Fail when entries after the last epoch are not anchored.
+    /// Fail when entries after the last epoch are not anchored, or an epoch
+    /// is only countersigned by the witness.
     pub require_anchors: bool,
+    /// The witness's public keys. Empty: countersignatures are counted, not
+    /// checked.
+    pub witness_keys: Vec<[u8; 32]>,
+    /// Fail when an epoch has no countersignature, or entries after the last
+    /// epoch have none yet.
+    pub require_witness: bool,
 }
 
 impl PackTrust {
@@ -84,7 +100,7 @@ impl PackTrust {
             Some(p) => RekorKey::from_pem(p).map_err(|e| format!("--rekor-key: {e}"))?,
             None => crate::trust::default_rekor_key(),
         };
-        Ok(Self { gate_keys: vec![], tsa_roots: Some(tsa_roots), rekor_key: Some(rekor_key), clock_skew_secs: 60, require_anchors: false })
+        Ok(Self { tsa_roots: Some(tsa_roots), rekor_key: Some(rekor_key), clock_skew_secs: 60, ..Default::default() })
     }
 }
 
@@ -118,6 +134,15 @@ pub struct PackReport {
     pub manifests: Vec<String>,
     pub failures: Vec<String>,
     pub require_anchors: bool,
+    /// Epochs whose countersignature verifies / that carry one.
+    pub witnessed: usize,
+    pub witness_total: usize,
+    /// Epochs without a countersignature; `None` when no witness key was
+    /// given to check them with.
+    pub unwitnessed: Option<Vec<u64>>,
+    /// Epochs with a valid countersignature and no anchor.
+    pub witness_only: Vec<u64>,
+    pub require_witness: bool,
 }
 
 impl PackReport {
@@ -126,7 +151,23 @@ impl PackReport {
         self.failures.is_empty()
             && self.gaps.is_empty()
             && self.entries_error.is_none()
-            && !(self.require_anchors && self.unanchored_tail.is_some())
+            && !(self.require_anchors && (self.unanchored_tail.is_some() || !self.witness_only.is_empty()))
+            && !self.witness_missing()
+    }
+
+    /// `--require-witness`, and an epoch has none or entries are in no epoch.
+    fn witness_missing(&self) -> bool {
+        let unwitnessed = self.unwitnessed.as_ref().is_none_or(|u| !u.is_empty());
+        self.require_witness && (unwitnessed || self.unanchored_tail.is_some())
+    }
+
+    fn witness_line(&self) -> String {
+        match &self.unwitnessed {
+            None if self.witness_total == 0 => String::new(),
+            None => format!("witnessed: {} epoch(s) carry a countersignature, not checked (--witness-key)\n", self.witness_total),
+            Some(without) if without.is_empty() => format!("witnessed: {}/{} epochs\n", self.witnessed, self.epochs),
+            Some(without) => format!("witnessed: {}/{} epochs, not epoch {}\n", self.witnessed, self.epochs, numbers(without)),
+        }
     }
 
     /// The report as printed by `cloakpipe verify`.
@@ -167,6 +208,7 @@ impl PackReport {
                 status(self.rekor_ok, self.rekor_total, " inclusion proofs"),
             ));
         }
+        out.push_str(&self.witness_line());
         if self.gaps.is_empty() {
             out.push_str("gaps: none\n");
         } else {
@@ -174,6 +216,9 @@ impl PackReport {
         }
         if let Some((a, b)) = self.unanchored_tail {
             out.push_str(&format!("unanchored: seq {a}..{b} (after the last epoch)\n"));
+        }
+        if !self.witness_only.is_empty() {
+            out.push_str(&format!("not anchored: epoch {} (witnessed only)\n", numbers(&self.witness_only)));
         }
         out.push_str(&format!(
             "denials: {}, approvals: {} required, {} granted, unknown side effects: {}, reconciled: {}\n",
@@ -188,9 +233,19 @@ impl PackReport {
         if self.require_anchors && self.unanchored_tail.is_some() {
             out.push_str("FAIL: entries after the last epoch are not anchored (--require-anchors)\n");
         }
+        if self.require_anchors && !self.witness_only.is_empty() {
+            out.push_str("FAIL: an epoch has no RFC 3161 or Rekor anchor (--require-anchors)\n");
+        }
+        if self.witness_missing() {
+            out.push_str("FAIL: not every entry is in an epoch the witness countersigned (--require-witness)\n");
+        }
         out.push_str(if self.ok() { "result: OK\n" } else { "result: FAIL\n" });
         out
     }
+}
+
+fn numbers(epochs: &[u64]) -> String {
+    epochs.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
 }
 
 /// `pack_hash` of a pack manifest given as JSON.
@@ -230,7 +285,7 @@ fn signed_by(keys: &BTreeMap<String, VerifyingKey>, signer: &str, digest: &[u8; 
 /// Verify an audit pack. Never panics on hostile input; everything wrong
 /// ends up in the report.
 pub fn verify_pack(tar: &[u8], trust: &PackTrust) -> PackReport {
-    let mut r = PackReport { require_anchors: trust.require_anchors, ..Default::default() };
+    let mut r = PackReport { require_anchors: trust.require_anchors, require_witness: trust.require_witness, ..Default::default() };
     let files = match ustar::read(tar) {
         Ok(f) => f,
         Err(e) => {
@@ -290,6 +345,8 @@ pub fn verify_pack(tar: &[u8], trust: &PackTrust) -> PackReport {
         r.gate_key = Some(signer.to_string());
     }
 
+    check_conflicts(&manifest["witness_conflicts"], &mut r.failures);
+
     // Entries.
     let entries = match by_name.get("entries.jsonl").map(|d| std::str::from_utf8(d)) {
         Some(Ok(text)) => match parse_jsonl(text) {
@@ -343,6 +400,13 @@ pub fn verify_pack(tar: &[u8], trust: &PackTrust) -> PackReport {
             r.manifests = listed.into_iter().collect();
         }
         Err(e) => r.failures.push(e),
+    }
+
+    if !trust.witness_keys.is_empty() {
+        r.unwitnessed = Some(vec![]);
+        if trust.witness_keys.iter().any(|k| trusted.contains(k)) {
+            r.failures.push("the witness key is the gate's own key: that is no witness".into());
+        }
     }
 
     // Epochs and anchors.
@@ -534,6 +598,7 @@ fn check_anchors(
     let subject: [u8; 32] = Sha256::digest(&artifact).into();
     let id = format!("epoch-{n}");
     let anchors = body.get("anchors").and_then(Value::as_array).cloned().unwrap_or_default();
+    let witnessed = check_witness(n, body, head, keys, by_seq, trust, r);
     let mut verified = 0usize;
     for a in &anchors {
         let kind = a.get("kind").and_then(Value::as_str).unwrap_or_default();
@@ -581,40 +646,97 @@ fn check_anchors(
             Err(e) => r.failures.push(format!("epoch {n}: {e}")),
             Ok((at, kind)) => {
                 verified += 1;
-                let limit = at + trust.clock_skew_secs;
-                let late = |t: i64| t > limit;
-                if late(head.sealed_at) {
-                    r.failures.push(format!(
-                        "epoch {n}: sealed at {} after its anchor ({kind} at {})",
-                        rfc3339_from_unix(head.sealed_at),
-                        rfc3339_from_unix(at)
-                    ));
-                }
-                for q in head.first_seq..=head.last_seq {
-                    let ts = by_seq.get(&q).and_then(|e| e.get("ts")).and_then(Value::as_str).and_then(parse_rfc3339_secs);
-                    match ts {
-                        Some(t) if late(t) => {
-                            r.failures.push(format!(
-                                "epoch {n}: entry {q} is stamped {} after its anchor ({kind} at {})",
-                                rfc3339_from_unix(t),
-                                rfc3339_from_unix(at)
-                            ));
-                            break;
-                        }
-                        Some(_) => {}
-                        None => {
-                            r.failures.push(format!("epoch {n}: entry {q} has no readable ts"));
-                            break;
-                        }
-                    }
-                }
+                check_times(n, head, (at, kind), by_seq, trust.clock_skew_secs, &mut r.failures);
             }
         }
     }
-    if anchors.is_empty() {
+    if anchors.is_empty() && witnessed {
+        r.witness_only.push(n);
+    } else if anchors.is_empty() {
         r.gaps.push(format!("epoch {n} is not anchored"));
     } else if verified == 0 {
         r.gaps.push(format!("epoch {n} has no anchor that verifies"));
+    }
+}
+
+/// The refusals recorded in `pack.json`: each is a failure, as is a member
+/// that is not a list of them.
+fn check_conflicts(recorded: &Value, failures: &mut Vec<String>) {
+    if recorded.is_null() {
+        return;
+    }
+    let Some(list) = recorded.as_array() else {
+        return failures.push("pack.json: witness_conflicts is not a list".into());
+    };
+    for c in list {
+        let at = c["refused_at"].as_str().and_then(parse_rfc3339_secs).map_or("an unknown time".to_string(), rfc3339_from_unix);
+        let epoch = c["epoch"].as_u64().map_or("?".to_string(), |n| n.to_string());
+        failures.push(format!("epoch {epoch}: the witness refused it at {at}: it had countersigned a different history"));
+    }
+}
+
+/// Whether the epoch carries a countersignature that verifies under a
+/// supplied witness key. Everything else about it goes in the report.
+fn check_witness(
+    n: u64,
+    body: &Value,
+    head: &Head,
+    keys: &BTreeMap<String, VerifyingKey>,
+    by_seq: &BTreeMap<u64, &Value>,
+    trust: &PackTrust,
+    r: &mut PackReport,
+) -> bool {
+    let envelope = body.get("witness").filter(|v| !v.is_null());
+    r.witness_total += usize::from(envelope.is_some());
+    let Some(unwitnessed) = r.unwitnessed.as_mut() else { return false };
+    let Some(envelope) = envelope else {
+        unwitnessed.push(n);
+        return false;
+    };
+    // The key the epoch's own signature was checked with.
+    let Some(ledger_key) = keys.get(&head.signer).map(VerifyingKey::to_bytes) else { return false };
+    match crate::witness::verify(envelope, &body["epoch"], &ledger_key, &trust.witness_keys) {
+        Ok(at) => {
+            r.witnessed += 1;
+            check_times(n, head, (at, "witness"), by_seq, trust.clock_skew_secs, &mut r.failures);
+            true
+        }
+        Err(e) => {
+            r.failures.push(format!("epoch {n}: witness countersignature: {e}"));
+            false
+        }
+    }
+}
+
+/// Nothing in an epoch may be stamped later than its anchor or
+/// countersignature `(time, kind)`.
+fn check_times(n: u64, head: &Head, (at, kind): (i64, &str), by_seq: &BTreeMap<u64, &Value>, skew: i64, failures: &mut Vec<String>) {
+    let late = |t: i64| t > at.saturating_add(skew);
+    let what = if kind == "witness" { "countersignature" } else { "anchor" };
+    if late(head.sealed_at) {
+        failures.push(format!(
+            "epoch {n}: sealed at {} after its {what} ({kind} at {})",
+            rfc3339_from_unix(head.sealed_at),
+            rfc3339_from_unix(at)
+        ));
+    }
+    for q in head.first_seq..=head.last_seq {
+        let ts = by_seq.get(&q).and_then(|e| e.get("ts")).and_then(Value::as_str).and_then(parse_rfc3339_secs);
+        match ts {
+            Some(t) if late(t) => {
+                failures.push(format!(
+                    "epoch {n}: entry {q} is stamped {} after its {what} ({kind} at {})",
+                    rfc3339_from_unix(t),
+                    rfc3339_from_unix(at)
+                ));
+                break;
+            }
+            Some(_) => {}
+            None => {
+                failures.push(format!("epoch {n}: entry {q} has no readable ts"));
+                break;
+            }
+        }
     }
 }
 

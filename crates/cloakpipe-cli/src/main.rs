@@ -14,6 +14,7 @@ mod audit_pack;
 #[cfg(feature = "certification")]
 mod cert;
 mod commands;
+mod discover;
 mod events;
 mod evidence;
 mod gate;
@@ -143,6 +144,9 @@ enum Commands {
     /// sessions): MCP vs built-in calls, servers, secrets touched; export
     /// MCP calls for `infer`
     Audit(Box<audit::AuditArgs>),
+    /// List the MCP servers this machine's coding agents are configured with
+    /// (Claude Code, Cursor, VS Code, Codex) and which run behind the gate
+    Discover(discover::DiscoverArgs),
     /// Claude Code PreToolUse hook: gate built-in tool calls (Bash, Read,
     /// Edit, WebFetch, ...) with the same manifest, policy and signed ledger
     Hook(Box<hook::HookArgs>),
@@ -278,6 +282,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Verify(args) => std::process::exit(verify::run(args)),
         Commands::Events { action } => std::process::exit(events::run(action)),
         Commands::Audit(args) => std::process::exit(audit::run(*args)),
+        Commands::Discover(args) => std::process::exit(discover::run(args)),
         Commands::Hook(args) => std::process::exit(hook::run(*args)),
         Commands::Infer(args) => std::process::exit(infer::run(*args)),
         Commands::Prove(args) => std::process::exit(prove::run(*args)),
@@ -326,6 +331,7 @@ async fn run(command: Commands, config: String) -> anyhow::Result<()> {
         | Commands::Verify(_)
         | Commands::Events { .. }
         | Commands::Audit(_)
+        | Commands::Discover(_)
         | Commands::Hook(_)
         | Commands::Infer(_)
         | Commands::Prove(_)

@@ -89,6 +89,21 @@ at most, low-entropy arguments of the call, and `show` as revealing what it
 lists. "Approve with an edit" (an approver changing an argument) is not
 possible: the broker never sees the arguments it would have to fingerprint.
 
+## Several approvers
+
+With `approvers: {from: [...], count: 2}` in the manifest
+([MANIFEST.md](MANIFEST.md#several-approvers)), the request says
+`"required": 2` and the broker collects that many receipts, from different
+approver keys, before it reports the request approved. The gate does not take
+its word for it: the poller verifies each receipt and writes them only if
+enough different keys signed the same operation; otherwise it writes nothing,
+raises `approval.mismatch`, and the call stays held. The gate then counts
+again on the call. One denial refuses the call, whoever had approved it.
+
+A broker that does not know `required` reports a request approved after one
+approval, which is not enough: such calls stay refused until the broker
+supports it, or the receipts are made with `cloakpipe approve`.
+
 ## Denied and expired
 
 | The broker reports | The gate |
@@ -133,6 +148,10 @@ query). A broker should reject a `t` more than five minutes from its clock.
 }
 ```
 
+`required` (an integer, optional) is how many different approver keys must
+sign. It is left out when one receipt by any trusted key is enough. When it is
+present (it may be 1) and `approvers` has key ids (`ed25519:<16 hex>`), only
+those keys count; any other entries are routes.
 `ttl_secs` is the tool's `approval.ttl` (900 when it sets none);
 `expires_at` is when the request lapses. `ledger_seq` names the decision
 ledger entry of the refusal (null without a ledger). A broker must store no
@@ -166,6 +185,10 @@ was for: a gate with a `--task-context` skips the records of another task,
 which belong to another process sharing the gate URL, and takes a record
 without it for its own. A gate with [sessions](SESSIONS.md) ignores a record
 without it, so there a broker must send it.
+
+A request with `required` over 1 carries `"envelopes": [ … ]` instead of
+`envelope`: one receipt per approver, all with the same `operationId`, and
+finishes as `approved` only with that many.
 
 **The receipt** (`envelope`) is a DSSE envelope made with
 [`cloakpipe-receipt`](../crates/cloakpipe-receipt)'s `sign_approval`, the

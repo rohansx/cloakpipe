@@ -449,7 +449,7 @@ pub async fn mcp_proxy(config_path: &str, args: crate::gate::McpProxyArgs) -> Re
     };
     // Event sinks (--events-log, --webhook, --otel-endpoint): checked and
     // opened before anything runs; delivery is on their own threads.
-    let sinks = match args.events.sinks() {
+    let sinks = match args.events.sinks(args.anchoring.witness.is_some()) {
         Ok(sinks) => sinks,
         Err(code) => std::process::exit(code),
     };
@@ -485,7 +485,7 @@ pub async fn mcp_proxy(config_path: &str, args: crate::gate::McpProxyArgs) -> Re
     // cannot record does not start.
     // Anchoring flags are checked (and their trust inputs read) before
     // anything starts.
-    let anchoring = match args.anchoring.configure(&args.ledger) {
+    let anchoring = match args.anchoring.configure(&args.ledger, args.events.webhook_secret_file.as_deref()) {
         Ok(a) => a,
         Err(code) => std::process::exit(code),
     };
@@ -498,7 +498,8 @@ pub async fn mcp_proxy(config_path: &str, args: crate::gate::McpProxyArgs) -> Re
     };
     // Epochs are sealed and anchored on their own thread, off the request
     // path; on exit the tail is sealed and anchored once more.
-    // A failed anchor is an `anchor.failed` event.
+    // A failed anchor, or an epoch the witness refused, is an
+    // `anchor.failed` event.
     let on_anchor = {
         let sinks = sinks.clone();
         let release = gate.as_ref().map(|g| crate::events::ReleaseInfo {
@@ -507,8 +508,14 @@ pub async fn mcp_proxy(config_path: &str, args: crate::gate::McpProxyArgs) -> Re
             policy_digest: g.policy_digest(),
         });
         move |e: &cloakpipe_ledger::anchoring::AnchorEvent| {
-            if let (cloakpipe_ledger::anchoring::AnchorEvent::Failed { last_seq, kind, .. }, Some(release)) = (e, &release) {
-                let event = crate::events::anchor_failed(release, kind, *last_seq);
+            use cloakpipe_ledger::anchoring::AnchorEvent;
+            let failed = match e {
+                AnchorEvent::Failed { last_seq, kind, .. } => Some((*kind, *last_seq)),
+                AnchorEvent::WitnessConflict { last_seq, .. } => Some(("witness_conflict", *last_seq)),
+                _ => None,
+            };
+            if let (Some((reason, last_seq)), Some(release)) = (failed, &release) {
+                let event = crate::events::anchor_failed(release, reason, last_seq);
                 for sink in &sinks {
                     sink.emit(&event);
                 }

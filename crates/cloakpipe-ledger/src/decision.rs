@@ -19,7 +19,8 @@
 //! - `release` (`sha256:` manifest digest), `tool`, `args_fingerprint`
 //!   (keyed: `hmac-sha256:`, see [`crate::gate_key::GateKey::args_fingerprint`];
 //!   never raw values), `task_id`, `operation_id`, `approval` (`sha256:` of
-//!   the approval receipt)
+//!   the approval receipt), `approvals` (every receipt's, when the call
+//!   needed several approvers)
 //! - `decision` (`allow` / `deny` / `require_approval`), `reason` (a denial
 //!   code, `ok`, or `reconciled`), `path` (the contract path of an argument
 //!   denial)
@@ -135,6 +136,9 @@ pub struct DecisionDraft {
     pub task_id: Option<String>,
     pub operation_id: Option<String>,
     pub approval: Option<String>,
+    /// Every receipt's digest, when the call needed several approvers
+    /// (`approval` is the first).
+    pub approvals: Option<Vec<String>>,
     pub outcome: Option<Outcome>,
     pub forwarded: bool,
     /// The digest of the tools lock the gate checked upstream tool
@@ -161,6 +165,7 @@ impl DecisionDraft {
             task_id: None,
             operation_id: None,
             approval: None,
+            approvals: None,
             outcome: None,
             forwarded: false,
             tools_lock: None,
@@ -218,6 +223,10 @@ pub struct DecisionEntry {
     /// hashes as before, too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionInfo>,
+    /// Only for a call several approvers signed: any other entry hashes as
+    /// before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<Vec<String>>,
     pub signer: String,
     pub prev_hash: String,
     pub entry_hash: String,
@@ -251,6 +260,7 @@ impl DecisionEntry {
             forwarded: draft.forwarded,
             tools_lock: draft.tools_lock,
             session: draft.session,
+            approvals: draft.approvals,
             signer,
             prev_hash: prev_hash.to_string(),
             entry_hash: String::new(),

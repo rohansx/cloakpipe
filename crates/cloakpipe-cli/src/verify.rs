@@ -32,9 +32,19 @@ pub struct VerifyArgs {
     /// How far an entry's time may run ahead of its anchor's
     #[arg(long = "clock-skew-secs", default_value_t = 60)]
     pub clock_skew_secs: i64,
-    /// Also fail when entries after the last epoch are not anchored yet
+    /// Also fail when entries after the last epoch are not anchored yet, or
+    /// an epoch is witnessed but has no RFC 3161 or Rekor anchor
     #[arg(long = "require-anchors")]
     pub require_anchors: bool,
+    /// Public key(s) of the ledger witness (repeatable): the list it
+    /// publishes at /.well-known/cloakpipe-witness.json, or a key file.
+    /// Checks the epochs' countersignatures and lists epochs without one.
+    #[arg(long = "witness-key", value_name = "FILE")]
+    pub witness_keys: Vec<PathBuf>,
+    /// Also fail when an epoch is not countersigned by the witness, or
+    /// entries after the last epoch are in none yet
+    #[arg(long = "require-witness", requires = "witness_keys")]
+    pub require_witness: bool,
 }
 
 /// A gate public key: 64 hex chars, or a key file whose `publicKey` is
@@ -53,6 +63,16 @@ fn gate_key(arg: &str) -> Res<[u8; 32]> {
         .ok_or_else(|| usage(format_args!("--key {arg}: publicKey must be 64 hex chars")))
 }
 
+/// The public keys in the `--witness-key` files.
+pub(crate) fn witness_keys(files: &[PathBuf]) -> Res<Vec<[u8; 32]>> {
+    let mut all = Vec::new();
+    for p in files {
+        let keys = cloakpipe_verify::witness::keys_from_json(&read(p)?);
+        all.extend(keys.map_err(|e| usage(format_args!("--witness-key {}: {e}", p.display())))?);
+    }
+    Ok(all)
+}
+
 pub fn run(a: VerifyArgs) -> i32 {
     finish(verify(a))
 }
@@ -65,6 +85,8 @@ fn verify(a: VerifyArgs) -> Res<i32> {
     trust.gate_keys = a.keys.iter().map(|k| gate_key(k)).collect::<Res<_>>()?;
     trust.clock_skew_secs = a.clock_skew_secs;
     trust.require_anchors = a.require_anchors;
+    trust.witness_keys = witness_keys(&a.witness_keys)?;
+    trust.require_witness = a.require_witness;
     let report = verify_pack(&bytes(&a.pack)?, &trust);
     print!("{}", report.render());
     Ok(if report.ok() { EXIT_OK } else { EXIT_INVALID })

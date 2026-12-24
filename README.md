@@ -154,7 +154,7 @@ The full list is in the [threat model](docs/THREAT_MODEL.md).
 | Manifest and Cedar policy | [MANIFEST](docs/MANIFEST.md) · [POLICY](docs/POLICY.md) |
 | Sessions, budgets, HTTP | [SESSIONS](docs/SESSIONS.md) · [HTTP](docs/HTTP.md) |
 | Approvals and events | [APPROVALS](docs/APPROVALS.md) · [EVENTS](docs/EVENTS.md) |
-| Drafting a contract, attack proof | [INFER](docs/INFER.md) · [AUDIT](docs/AUDIT.md) · [PROVE](docs/PROVE.md) |
+| Drafting a contract, attack proof | [INFER](docs/INFER.md) · [DISCOVER](docs/DISCOVER.md) · [AUDIT](docs/AUDIT.md) · [PROVE](docs/PROVE.md) |
 | Ledger, anchoring, keys | [ACTION_BOUNDARY](docs/ACTION_BOUNDARY.md) · [ANCHORING](docs/ANCHORING.md) · [KEYS](docs/KEYS.md) |
 | Threat model | [THREAT_MODEL](docs/THREAT_MODEL.md) |
 | Examples | [support-agent](examples/support-agent) · [meta-agent](examples/meta-agent) · [filesystem](examples/filesystem) · [claude-code-hook](examples/claude-code-hook) |
