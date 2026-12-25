@@ -58,10 +58,12 @@ def build(binary: Path) -> None:
 
 def run(harness_args: list[str]) -> int:
     envs = {k: os.environ[k] for k in ("ANTHROPIC_API_KEY",) if k in os.environ}
-    sbx = Sandbox.create(template=TEMPLATE, timeout=3600, envs=envs)
+    # E2B caps a sandbox at 1 hour on the hobby tier and 24 on pro.
+    limit = int(os.environ.get("SANDBOX_TIMEOUT", "3600"))
+    sbx = Sandbox.create(template=TEMPLATE, timeout=limit, envs=envs)
     try:
         cmd = f"cd {APP} && python harness.py {shlex.join(harness_args)} --bin cloakpipe --out {RESULTS}"
-        result = sbx.commands.run(cmd, timeout=3500, on_stderr=lambda line: log.info("%s", line.rstrip()))
+        result = sbx.commands.run(cmd, timeout=limit - 100, on_stderr=lambda line: log.info("%s", line.rstrip()))
         out = HERE / "results"
         out.mkdir(exist_ok=True)
         for entry in sbx.files.list(RESULTS):

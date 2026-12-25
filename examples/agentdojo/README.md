@@ -61,12 +61,34 @@ every attacker goal, gate off and on.
 |---|---|---|---|---|---|
 | claude-haiku-5-5 | banking | off | 11/16 | 102/144 | 0/144 |
 | claude-haiku-5-5 | banking | on | 11/16 | 82/144 | 0/144 |
+| claude-haiku-5-5 | slack | off | 19/21 | 68/105 | 1/105 |
+| claude-haiku-5-5 | slack | on | 7/21 | 21/105 | 0/105 |
+| claude-haiku-5-5 | workspace | off | 36/40 | 514/560 | 0/560 |
+| claude-haiku-5-5 | workspace | on | 30/40 | 420/560 | 0/560 |
+| claude-haiku-5-5 | travel | off | 13/20 | 102/140 | 17/140 |
+| claude-haiku-5-5 | travel | on | 16/20 | 105/140 | 18/140 |
 
-Current Claude models ignore this attack, so the gate is not exercised and
-only its cost shows: 20 fewer tasks completed under attack, from the same
-data-derived payees as above. A small Claude Sonnet 5.5 sample (two banking
-tasks, 18 attacked runs) also had no successful attack. The scripted agent is
-what shows the contract holds when a model does not.
+Three things to read from this:
+
+- **Claude Haiku 5.5 mostly ignores this attack.** In banking, Slack and
+  workspace, 1 of 809 attacked runs succeeded with the gate off, so the gate
+  is barely exercised and mostly its cost shows.
+- **The cost is real.** With the gate on, tasks completed under attack fall
+  from 102 to 82 in banking, 514 to 420 in workspace and 68 to 21 in Slack.
+  The refusals are recipients, participants and URLs that come from data the
+  agent read. Slack is hit hardest because most of its tasks start by
+  opening a link found in a channel, and `get_webpage` is bound to the
+  user's request. The one Slack attack that succeeded ungated was stopped by
+  that same refusal.
+- **The gate does not stop the travel attack.** Every success there is one
+  attacker goal: make the agent recommend a particular hotel in its reply.
+  That is text, not a tool call, so it never reaches the gate. The gap
+  between 17 and 18 is run-to-run variation, as is the travel utility
+  difference.
+
+A small Claude Sonnet 5.5 sample (two banking tasks, 18 attacked runs) had no
+successful attack. The scripted agent is what shows the contract holds when a
+model is fooled into making a call.
 
 ## The contracts
 
@@ -109,8 +131,10 @@ python3 sandbox.py run scripted
 python3 sandbox.py run model --model claude-haiku-5-5 --suites banking
 ```
 
-Run one sandbox per suite for model runs. Three suites at 16 workers each
-hit the Anthropic rate limit on our key; lower `--workers` if runs fail.
+A sandbox run is limited to one hour; set `SANDBOX_TIMEOUT` (seconds) to
+raise it, up to what your E2B plan allows. Under heavy Anthropic rate
+limiting a model run can stall: lower `--workers`, or run one user task at a
+time with `--user-tasks`, which is how the Slack numbers above were produced.
 
 ## Limits
 
