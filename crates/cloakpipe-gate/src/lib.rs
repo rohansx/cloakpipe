@@ -21,6 +21,7 @@ pub mod gate;
 pub mod operations;
 pub mod quorum;
 pub mod session;
+pub mod stop;
 pub mod witness;
 
 pub use cloakpipe_policy::Counters;

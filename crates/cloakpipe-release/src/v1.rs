@@ -16,6 +16,8 @@
 //!       amount: { type: number, min: 0, max: 500, required: true }
 //!     side_effect: true
 //!     approval: { when: "amount > 100", approvers: ["slack:#support-leads"], ttl: 15m, show: [amount] }
+//!     # optional: a running total per order ([`BudgetRule`])
+//!     # budget: { sum: amount, per: "{ticket_id}", auto: 100, max: 500 }
 //! ```
 //!
 //! The manifest compiles into the same [`ToolRule`]s a legacy
@@ -42,7 +44,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub use crate::rules::{is_keyid, parse_duration, ApprovalRule, Condition, Effect, IdempotencyKey, Quorum};
+pub use crate::rules::{is_keyid, parse_duration, ApprovalRule, BudgetRule, Condition, Effect, IdempotencyKey, Quorum};
 
 /// The conventional file name.
 pub const FILE_NAME: &str = "cloakpipe.manifest.yaml";
@@ -181,6 +183,16 @@ struct RawTool {
     idempotency_key: Option<String>,
     approval: Option<RawApproval>,
     max_calls: Option<u64>,
+    budget: Option<RawBudget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBudget {
+    sum: String,
+    per: String,
+    auto: Option<i64>,
+    max: i64,
 }
 
 #[derive(Deserialize)]
@@ -374,7 +386,37 @@ impl RawTool {
             }
             None => None,
         };
+        let budget = match self.budget {
+            Some(b) => {
+                // Its totals live on the tool's operations.
+                if !side_effect {
+                    return Err(format!("{tool}: budget applies only to a side-effecting tool (side_effect: true)"));
+                }
+                if arguments.get(&b.sum).map(|a| a.ty) != Some(Some(JsonType::Integer)) {
+                    return Err(format!(
+                        "{tool}: budget.sum names {:?}, which must be a declared argument with type: integer (whole minor units)",
+                        b.sum
+                    ));
+                }
+                let per = IdempotencyKey::parse(&b.per).map_err(|e| format!("{tool}: {}", e.replace("idempotency_key", "budget.per")))?;
+                // A whole string or integer: an object could carry a member
+                // the agent varies to open a fresh total.
+                let scalar = |r: &&str| matches!(arguments.get(*r).map(|a| a.ty), Some(Some(JsonType::String | JsonType::Integer)));
+                if let Some(root) = per.argument_roots().find(|r| !scalar(r)) {
+                    return Err(format!("{tool}: budget.per uses {root:?}, which must be a declared argument with type: string or integer"));
+                }
+                if b.max < 1 {
+                    return Err(format!("{tool}: budget.max must be at least 1"));
+                }
+                if b.auto.is_some_and(|auto| auto < 0 || auto > b.max) {
+                    return Err(format!("{tool}: budget.auto must be between 0 and budget.max"));
+                }
+                Some(BudgetRule { sum: b.sum, per, auto: b.auto, max: b.max })
+            }
+            None => None,
+        };
         Ok(ToolRule {
+            budget,
             side_effect,
             requires_approval: approval.is_some(),
             arguments,

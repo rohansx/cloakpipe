@@ -536,7 +536,7 @@ impl Interceptor {
                                 operation = auth.operation;
                             }
                             Err(denial) => {
-                                let always = denial.is_upstream() || session.is_err();
+                                let always = denial.holds_in_shadow() || session.is_err();
                                 // Shadow mode forwards it: a side-effecting call is
                                 // still an operation (tracking is not a release rule).
                                 if gate.mode == GateMode::Shadow && !always {
@@ -1749,7 +1749,7 @@ fn coordinate(
         }
     }
     let decision = match store.lock() {
-        Ok(mut s) => s.begin_for(&op.operation_id, tool, &op.fingerprint.0, &origin),
+        Ok(mut s) => s.begin_for(&op.operation_id, tool, &op.fingerprint.0, &origin, op.budget.as_ref().map(|b| (b.key.as_str(), b.amount, b.derived_id.as_str())), op.known),
         Err(_) => return Coordinated::Deny(Denial::OperationsUnavailable),
     };
     match decision {
@@ -1791,6 +1791,8 @@ fn coordinate(
             }
         }
         Ok(Begin::Conflict) => Coordinated::Deny(Denial::OperationConflict { operation_id: op.operation_id.clone() }),
+        // Nothing was started: the agent's next try is decided in full.
+        Ok(Begin::Released) => Coordinated::Deny(Denial::OperationsUnavailable),
         Ok(Begin::ReconcileBeforeRetry(_)) => {
             Coordinated::Deny(Denial::ReconcileBeforeRetry { operation_id: op.operation_id.clone() })
         }

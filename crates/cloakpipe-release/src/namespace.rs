@@ -49,6 +49,9 @@ pub const OPERATION_ID_DOMAIN: &str = "cloakpipe.co/operation/v1";
 /// `idempotency_key` template.
 pub const IDEMPOTENCY_KEY_OPERATION_ID_DOMAIN: &str = "cloakpipe.co/operation/idempotency-key/v1";
 
+/// Domain separator of a budget key (a v1 manifest tool's `budget.per`).
+pub const BUDGET_KEY_DOMAIN: &str = "cloakpipe.co/budget/v1";
+
 /// Domain separator of a release audit pack's signing input.
 pub const RELEASE_AUDIT_PACK_SIGNING_DOMAIN: &str = "cloakpipe.co/release-audit-pack/v1alpha1";
 pub const LEGACY_RELEASE_AUDIT_PACK_SIGNING_DOMAIN: &str = "cloakpipe.dev/release-audit-pack/v1alpha1";

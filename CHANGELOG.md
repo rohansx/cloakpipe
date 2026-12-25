@@ -9,6 +9,19 @@ may contain breaking changes; these are marked **Breaking**.
 
 ## [Unreleased]
 
+### Added
+
+- `budget:` on a manifest tool: a running total of an integer argument per
+  key (`budget: { sum: amount, per: "{order_id}", auto: 10000, max: 50000 }`).
+  Calls that ran, are in flight or have an unknown outcome count; above
+  `auto` a call needs approval, above `max` it is refused as
+  `budget_exceeded`, with or without a receipt. The total is the gate's, across
+  its sessions ([docs/MANIFEST.md](docs/MANIFEST.md#budget)).
+- `mcp-proxy --stop-file FILE`: while the file exists every call is refused
+  as `emergency_stop`, in shadow mode too. With `--admin-listen`, `POST` and
+  `DELETE /admin/v1/kill` write and remove it with a reason
+  ([docs/SESSIONS.md](docs/SESSIONS.md#stopping-a-gate)).
+
 ## [0.17.0] - 2026-12-24
 
 One gate can now serve many tasks and stop one that loops or overspends its

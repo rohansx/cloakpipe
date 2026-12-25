@@ -27,6 +27,29 @@ impl Effect {
     }
 }
 
+/// A tool's `budget:` block: a running total of one integer argument, kept
+/// per key (an order, a customer), over every call that ran or may have run.
+///
+/// ```yaml
+/// budget: { sum: amount, per: "{order_id}", auto: 10000, max: 50000 }
+/// ```
+///
+/// With `total` = what earlier calls under the same key spent or still hold
+/// (done, in flight or of unknown outcome) plus this call's amount: above
+/// `max` the call is refused (`budget_exceeded`), above `auto` it needs
+/// approval, otherwise it runs. Amounts are whole numbers (minor units).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetRule {
+    /// The top-level integer argument that is summed.
+    pub sum: String,
+    /// What a total is kept per: a template like `idempotency_key`'s.
+    pub per: IdempotencyKey,
+    /// Totals above this need approval. `None`: only `max` applies.
+    pub auto: Option<i64>,
+    /// Totals above this are refused.
+    pub max: i64,
+}
+
 /// A tool's `approval:` block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovalRule {

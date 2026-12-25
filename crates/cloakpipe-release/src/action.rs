@@ -102,3 +102,17 @@ pub fn derive_idempotent_operation_id(key: &[u8; 32], release: &str, tool: &str,
     let digest = hex::encode(mac.finalize().into_bytes());
     format!("op-{}", &digest[..32])
 }
+
+/// The key a v1 manifest tool's `budget:` totals are kept under: `bk-` + the
+/// first 32 hex digits of `HMAC-SHA256(key, jcs([domain, release, tool,
+/// rendered_per]))`, with `domain` [`namespace::BUDGET_KEY_DOMAIN`]. Keyed
+/// like an operation id, so the operations database holds no order or
+/// customer reference in the clear.
+pub fn derive_budget_key(key: &[u8; 32], release: &str, tool: &str, rendered_per: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes a key of any length");
+    let fields = json!([namespace::BUDGET_KEY_DOMAIN, release, tool, rendered_per]);
+    mac.update(&serde_json_canonicalizer::to_vec(&fields).expect("strings encode"));
+    let digest = hex::encode(mac.finalize().into_bytes());
+    format!("bk-{}", &digest[..32])
+}

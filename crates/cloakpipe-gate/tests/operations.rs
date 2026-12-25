@@ -27,6 +27,9 @@ fn the_table_has_the_documented_columns() {
         ("result", "TEXT", 0),
         ("updated_at", "TEXT", 0),
         ("result_masked", "INTEGER", 0),
+        ("budget_key", "TEXT", 0),
+        ("amount", "INTEGER", 0),
+        ("derived_id", "TEXT", 0),
     ];
     let expected: Vec<(String, String, i64)> = expected.iter().map(|(n, t, p)| (n.to_string(), t.to_string(), *p)).collect();
     assert_eq!(cols, expected);
