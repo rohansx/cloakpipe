@@ -216,6 +216,21 @@ There the gate is advice the calling process must follow: code in that
 process can skip the check or report a false outcome, and tools cannot be
 pinned.
 
+**The stop switch.** Whoever can create the `--stop-file` stops the gate, and
+whoever can remove it lets it run again: give the file's directory to the
+operator only. The admin key works the switch too (`/admin/v1/kill`), which
+is one more reason an agent must never hold it. A stop or a resume is
+appended to `<stop file>.log`, a plain local file that is not part of the
+signed ledger; the refusals a stop causes are in the ledger.
+
+**Budgets.** A `budget` counts calls that went through this gate's
+operations database. A refund made another way (a dashboard, another gate
+with its own database) is not in the total, and neither is the provider's
+real balance: read that from the provider before a financial write. A call
+waiting for approval reserves nothing, so two calls can each be approved
+past `auto`; `max` still holds for both, because it is checked again when
+each one runs.
+
 ## Reporting
 
 Please report vulnerabilities privately; see [SECURITY.md](../SECURITY.md).

@@ -122,6 +122,7 @@ Unknown keys are errors, at every level.
 | `idempotency_key` | Side-effecting tools only. A template that names the operation, so that a retry is recognised as the same operation. |
 | `approval` | The call needs a signed approval receipt for its exact arguments. |
 | `max_calls` | The most calls to this tool one session may make. See [Limits](#limits). |
+| `budget` | Side-effecting tools only. A running total of one integer argument per key (an order, a customer), with a limit above which a call needs approval and a ceiling above which it is refused. |
 
 A tool that is not declared is refused as `undeclared_tool`.
 
@@ -225,7 +226,7 @@ approval:
 
 | Key | Meaning |
 |---|---|
-| `when` | Approval is needed only when this holds. Without `when`, every call needs approval. |
+| `when` | Approval is needed only when this holds. Without `when`, every call needs approval, unless the tool has a [`budget`](#budget) with `auto`: then the budget is the condition. |
 | `approvers` | Free-form routing strings. The gate does not contact anyone; it puts them in the `approval_required` refusal with the call `fingerprint`, so your approval flow knows where to send the request. Or `{from, count}`: see [several approvers](#several-approvers). |
 | `ttl` | The longest validity a receipt may have (`notAfter - approvedAt`): `30s`, `15m`, `1h30m`, `1d`. A receipt valid for longer is `approval_invalid`. |
 | `show` | Top-level arguments (declared under `args`) whose values an approval broker may see in a request, so the approver can decide: `[amount, ticket_id]`. Scalar values only: an argument declared `type: object` or `type: array` is refused, and an object or array value of an untyped argument is left out. Default: none, and no other value is ever sent. Keep it short: see [APPROVALS.md](APPROVALS.md#what-the-broker-sees). |
@@ -282,6 +283,69 @@ what makes one invalid or expired:
 human and fetch the receipt back (`mcp-proxy --approvals-url`), see
 [APPROVALS.md](APPROVALS.md).
 
+## `budget`
+
+A per-call `max` cannot see that two refunds of 70 on one order add up to
+140. A budget can: it keeps a running total of one argument, per key.
+
+```yaml
+issue_refund:
+  args:
+    order_id: { type: string, one_of_context: ["order.id"], required: true }
+    intent:   { type: string, pattern: "[a-z0-9-]{1,40}", required: true }
+    amount:   { type: integer, required: true }     # minor units: 24000 is 240.00
+  side_effect: true
+  idempotency_key: "{order_id}:{intent}"
+  approval: { approvers: ["slack:#support-leads"], ttl: 15m, show: [amount] }
+  budget: { sum: amount, per: "{order_id}", auto: 10000, max: 50000 }
+```
+
+| Key | Meaning |
+|---|---|
+| `sum` | The argument that is added up. It must be declared with `type: integer`: amounts are whole numbers, so use minor units (cents). |
+| `per` | What a total is kept per: a template like `idempotency_key`'s (`{order_id}`, `{task.customer.id}`). An argument in it must be declared with `type: string` or `integer`. |
+| `auto` | Optional. A call that takes the total above this needs approval. |
+| `max` | A call that would take the total above this is refused as `budget_exceeded`. |
+
+The **total** is what every other operation under the same key has spent or
+still holds, plus this call's amount:
+
+| The earlier operation is | Its amount counts |
+|---|---|
+| `done` | yes: it was spent |
+| `in_flight` | yes: it is reserved until the tool answers |
+| `unknown` | yes: it may have been spent, until an operator [reconciles](ACTION_BOUNDARY.md#reconciling) it |
+| `failed`, `not_applied` | no: it is released |
+
+With the example above, on a fresh order: 10000 runs, 10001 to 50000 needs
+approval, 50001 is refused. After a refund of 7000 ran (or while it is still
+in flight), a second 7000 needs approval, because the order would stand at
+14000.
+
+- A retry of the same operation (the same `idempotency_key`, or the same
+  approved call) is not counted twice.
+- An approval lets a call past `auto`, never past `max`. The total is read
+  again when the approved call arrives, so an approval granted before the
+  order filled up does not run after.
+- A call waiting for approval reserves nothing; only a forwarded call does.
+- An amount that is missing, zero, negative or not a whole number is
+  `argument_invalid`.
+- A budget is not one of a session's [limits](#limits): a refused call does
+  not stop the session, and the total is shared by every session of the gate.
+- Totals are kept in the operations database, so they are one gate's: two
+  gates with a database each keep two totals.
+- Totals have no time window: they last as long as the operations database.
+  Calls made before the tool had a budget are not in them.
+- The key is the argument's exact text: `O-1` and `o-1` are two keys. Bind
+  the argument to the task (`one_of_context`) or give it a strict `pattern`,
+  so the agent cannot open a fresh total by respelling it.
+- The key is stored keyed (HMAC under the operations database's own key), so
+  the database holds no order or customer reference in the clear.
+
+Give the tool an `idempotency_key` that names the business intent, as
+above: two different refunds on one order are then two operations, and the
+same refund sent twice is one.
+
 ## Digests
 
 - The **manifest digest** is `sha256:` over the RFC 8785 (JCS) form of the
@@ -304,7 +368,9 @@ human and fetch the receipt back (`mcp-proxy --approvals-url`), see
 | `policy_denied` | Cedar | See [POLICY.md](POLICY.md). |
 | `approval_required`, `approval_invalid`, `approval_expired` | approval | No receipt; a receipt that fails a check; a receipt past `notAfter`. |
 | `approval_denied` | approval | An approver denied this exact call through an approval broker, and the denial still holds ([APPROVALS.md](APPROVALS.md#denied-and-expired)). |
+| `budget_exceeded` | budget | The call would take its [`budget`](#budget) total past `max`. A session that reached one of its [limits](#limits) is refused with the same reason. |
 | `operation_conflict`, `reconcile_before_retry` | operations | See [ACTION_BOUNDARY.md](ACTION_BOUNDARY.md#states). |
+| `emergency_stop` | any | An operator stopped the gate ([SESSIONS.md](SESSIONS.md#stopping-a-gate)). |
 | `fail_closed` | any | Something could not be evaluated or recorded; the call is refused. |
 
 ## The legacy format

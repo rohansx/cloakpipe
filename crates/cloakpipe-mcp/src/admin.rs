@@ -8,6 +8,9 @@
 //! | `GET /admin/v1/sessions/<id>` | one |
 //! | `PATCH /admin/v1/sessions/<id>` | `{"task": …}` replaces its task context |
 //! | `DELETE /admin/v1/sessions/<id>` | close it and the ones opened under it |
+//! | `GET /admin/v1/kill` | whether the gate is stopped ([`crate::stop`]) |
+//! | `POST /admin/v1/kill` | `{"reason": …}` stops it: every call is refused as `emergency_stop` |
+//! | `DELETE /admin/v1/kill` | `{"reason": …}` lets it run again |
 //!
 //! It is a listener of its own, so no path of the agents' listener reaches
 //! it, and every request needs the admin key, which is not the listen token
@@ -20,6 +23,7 @@
 use crate::http::{check_bearer, check_origin, plain_json};
 use crate::proxy::DecisionLog;
 use crate::session::{NewSession, SessionError, SessionRow, SessionStore};
+use crate::stop;
 use anyhow::{Context, Result};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -34,16 +38,22 @@ use cloakpipe_release::ReleaseHash;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// How long a session lasts when its opening does not say.
 pub const DEFAULT_TTL: &str = "1h";
 
-/// The admin listener's address and key.
+/// The longest reason a stop or a resume may carry.
+const MAX_REASON: usize = 500;
+
+/// The admin listener's address and key, and the gate's stop file
+/// (`--stop-file`; without one `/admin/v1/kill` answers `503`).
 #[derive(Clone)]
 pub struct AdminConfig {
     pub addr: SocketAddr,
     pub key: String,
+    pub stop_file: Option<PathBuf>,
 }
 
 /// What the admin API works on.
@@ -57,6 +67,7 @@ struct Admin {
 
 struct Shared {
     key: String,
+    stop_file: Option<PathBuf>,
     admin: Mutex<Admin>,
 }
 
@@ -78,7 +89,7 @@ impl AdminListener {
         }
         eprintln!("cloakpipe: admin API listening on http://{local}/admin/v1/sessions");
         let admin = Admin { store, decisions, release: release.0, digest: release.1 };
-        Ok(Self { listener, shared: Arc::new(Shared { key: config.key, admin: Mutex::new(admin) }) })
+        Ok(Self { listener, shared: Arc::new(Shared { key: config.key, stop_file: config.stop_file, admin: Mutex::new(admin) }) })
     }
 
     /// Serve until the future is dropped.
@@ -86,6 +97,7 @@ impl AdminListener {
         let app = Router::new()
             .route("/admin/v1/sessions", get(list).post(open))
             .route("/admin/v1/sessions/:id", get(show).patch(change).delete(close))
+            .route("/admin/v1/kill", get(kill_status).post(kill).delete(resume))
             .with_state(self.shared);
         axum::serve(self.listener, app).await.context("serving the admin API")
     }
@@ -257,4 +269,60 @@ async fn change(State(shared): State<Arc<Shared>>, headers: HeaderMap, Path(id):
 
 async fn close(State(shared): State<Arc<Shared>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     run(shared, headers, move |a| a.close(&id)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reason {
+    reason: String,
+}
+
+fn failed(status: StatusCode, why: &str) -> Response {
+    plain_json(status, json!({ "error": why }))
+}
+
+/// Check the key and the origin, then stop (`Some(true)`), resume
+/// (`Some(false)`) or only look, and answer how the gate stands. A stop or a
+/// resume needs a reason. Touching a file is quick: no blocking thread.
+fn stop_switch(shared: &Shared, headers: &HeaderMap, change: Option<(bool, &[u8])>) -> Response {
+    if let Err(resp) = check_bearer(headers, &shared.key).and_then(|_| check_origin(headers)) {
+        return *resp;
+    }
+    let Some(file) = &shared.stop_file else {
+        return failed(StatusCode::SERVICE_UNAVAILABLE, "the gate was started without --stop-file");
+    };
+    if let Some((stopping, body)) = change {
+        let reason = match serde_json::from_slice::<Reason>(body) {
+            Ok(r) if !r.reason.trim().is_empty() && r.reason.chars().count() <= MAX_REASON => r.reason.trim().to_string(),
+            _ => return failed(StatusCode::BAD_REQUEST, &format!("the request body: {{\"reason\": …}}, 1 to {MAX_REASON} characters")),
+        };
+        let changed = if stopping { stop::stop(file, &reason).map(|_| true) } else { stop::resume(file, &reason) };
+        match changed {
+            Ok(true) => tracing::warn!(reason = %reason, stopped = stopping, "the gate's stop switch was changed"),
+            Ok(false) => return failed(StatusCode::CONFLICT, "the gate is not stopped"),
+            Err(e) => {
+                tracing::error!(error = %e, "the stop file could not be changed");
+                return failed(StatusCode::INTERNAL_SERVER_ERROR, "the stop file could not be changed; see the gate's log");
+            }
+        }
+    }
+    plain_json(
+        StatusCode::OK,
+        match stop::status(file) {
+            Some(held) => json!({ "stopped": true, "stopped_at": held.get("stopped_at"), "reason": held.get("reason") }),
+            None => json!({ "stopped": false }),
+        },
+    )
+}
+
+async fn kill_status(State(shared): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    stop_switch(&shared, &headers, None)
+}
+
+async fn kill(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+    stop_switch(&shared, &headers, Some((true, &body)))
+}
+
+async fn resume(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+    stop_switch(&shared, &headers, Some((false, &body)))
 }

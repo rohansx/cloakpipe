@@ -668,3 +668,66 @@ fn a_gate_that_could_not_hold_an_agent_to_its_session_does_not_start() {
     std::fs::write(dir.path().join("other.yaml"), MANIFEST.replace("release: support", "release: refunds")).unwrap();
     run(Some(&live), &[&up, &["--manifest", "other.yaml", "--operations-db", "ops.db"]]);
 }
+
+// ── the stop switch and order budgets ───────────────────────────────────
+
+const REFUNDS: &str = r#"
+  issue_refund:
+    args:
+      order_id: { type: string, pattern: "O-[0-9]{1,8}", required: true }
+      intent: { type: string, required: true }
+      amount: { type: integer, required: true }
+    side_effect: true
+    idempotency_key: "{order_id}:{intent}"
+    budget: { sum: amount, per: "{order_id}", auto: 10000, max: 50000 }
+"#;
+
+fn refund(order: &str, intent: &str, amount: i64) -> Value {
+    json!({"order_id": order, "intent": intent, "amount": amount})
+}
+
+#[test]
+fn an_operator_stops_the_gate_and_an_order_has_a_ceiling() {
+    let dir = setup_with(&format!("{MANIFEST}{REFUNDS}"));
+    std::fs::write(dir.path().join("upstream.py"), UPSTREAM.replace(r#""send_email")"#, r#""send_email", "issue_refund")"#)).unwrap();
+    let g = Gate::start(dir.path(), &["--operations-db", "ops.db", "--upstream", "python3 upstream.py", "--stop-file", "stop"]);
+    let kill = |method: &str, key: &str, body: Value| {
+        let (status, _, body) = send(method, &format!("{}/admin/v1/kill", g.admin), &[("Authorization", &format!("Bearer {key}"))], &body);
+        (status, body)
+    };
+    let (_, token) = g.open_task("t-1");
+    let mcp = g.connect(&token);
+
+    // The order's total: 6000, then 6000 more crosses `auto`, and `max` is final.
+    assert_eq!(reason(&g.call(&mcp, "issue_refund", refund("O-1", "a", 6_000))), "allowed");
+    assert_eq!(reason(&g.call(&mcp, "issue_refund", refund("O-1", "b", 6_000))), "approval_required");
+    assert_eq!(reason(&g.call(&mcp, "issue_refund", refund("O-1", "c", 44_001))), "budget_exceeded");
+    assert_eq!(reason(&g.call(&mcp, "issue_refund", refund("O-2", "a", 6_000))), "allowed", "another order has its own total");
+    // Another task's session draws on the same order.
+    let (_, other) = g.open_task("t-2");
+    assert_eq!(reason(&g.call(&g.connect(&other), "issue_refund", refund("O-1", "d", 4_001))), "approval_required");
+    // Refusing for the budget does not stop the session.
+    assert_eq!(reason(&g.call(&mcp, "read_ticket", json!({"ticket_id": "T-1"}))), "allowed");
+
+    // Only the admin key works the switch, and it needs a reason.
+    assert_eq!(kill("POST", LISTEN, json!({"reason": "x"})).0, 401);
+    assert_eq!(kill("POST", &token, json!({"reason": "x"})).0, 401);
+    assert_eq!(kill("POST", ADMIN, json!({"reason": " "})).0, 400);
+    assert_eq!(kill("GET", ADMIN, Value::Null).1, json!({"stopped": false}));
+    let (status, body) = kill("POST", ADMIN, json!({"reason": "refunds look wrong"}));
+    assert_eq!((status, &body["stopped"], &body["reason"]), (200, &json!(true), &json!("refunds look wrong")), "{body}");
+    assert_eq!(reason(&g.call(&mcp, "read_ticket", json!({"ticket_id": "T-1"}))), "emergency_stop");
+    assert_eq!(reason(&g.call(&mcp, "issue_refund", refund("O-3", "a", 100))), "emergency_stop");
+    assert_eq!(kill("DELETE", ADMIN, json!({})).0, 400);
+    assert_eq!(kill("DELETE", ADMIN, json!({"reason": "checked with finance"})).1, json!({"stopped": false}));
+    assert_eq!(kill("DELETE", ADMIN, json!({"reason": "again"})).0, 409);
+    assert_eq!(reason(&g.call(&mcp, "read_ticket", json!({"ticket_id": "T-1"}))), "allowed");
+    // A file made by hand stops it too.
+    std::fs::write(dir.path().join("stop"), "").unwrap();
+    assert_eq!(reason(&g.call(&mcp, "read_ticket", json!({"ticket_id": "T-1"}))), "emergency_stop");
+
+    let sent = std::fs::read_to_string(dir.path().join("upstream-calls.txt")).unwrap();
+    assert_eq!(sent.lines().collect::<Vec<_>>(), ["issue_refund", "issue_refund", "read_ticket", "read_ticket"], "nothing refused reached the tool");
+    let log = std::fs::read_to_string(dir.path().join("stop.log")).unwrap();
+    assert!(log.contains("refunds look wrong") && log.contains("checked with finance"), "{log}");
+}

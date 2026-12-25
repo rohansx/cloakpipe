@@ -98,6 +98,13 @@ pub struct McpProxyArgs {
     /// agent; it must differ from the listen token.
     #[arg(long = "admin-key-file", value_name = "FILE", requires = "admin_listen")]
     pub admin_key_file: Option<PathBuf>,
+    /// The gate's stop switch: while FILE exists every tool call is refused
+    /// as emergency_stop, in shadow mode too. It is looked at on every call,
+    /// so `touch FILE` stops a running gate and `rm FILE` lets it run again;
+    /// with --admin-listen, so do POST and DELETE /admin/v1/kill. A file
+    /// that cannot be looked at counts as present.
+    #[arg(long = "stop-file", value_name = "FILE")]
+    pub stop_file: Option<PathBuf>,
     /// Manifest the agent runs under (cloakpipe.manifest.yaml; a legacy
     /// Agent Release is deprecated). Enables the tool gate: tools/call must
     /// name a tool the manifest declares, with arguments it allows.
@@ -247,6 +254,7 @@ impl McpProxyArgs {
             || self.operations_db.is_some()
             || self.state_db.is_some()
             || self.admin_listen.is_some()
+            || self.stop_file.is_some()
     }
 }
 
@@ -351,6 +359,12 @@ pub(crate) fn gate_from_args(a: &McpProxyArgs) -> Res<Option<cloakpipe_mcp::Tool
             gate.policy_ids().len(),
             path.display()
         );
+    }
+    if let Some(stop_file) = &a.stop_file {
+        gate = gate.with_stop_file(stop_file);
+        if gate.stopped() {
+            eprintln!("warning: the gate is stopped ({} exists): every tool call is refused until it is removed", stop_file.display());
+        }
     }
     let gate = with_sessions(a, gate)?;
     // A side-effect tool with no operations store, or a policy not loaded, must not run.
@@ -480,7 +494,7 @@ pub(crate) fn admin_from_args(a: &McpProxyArgs) -> Res<Option<(cloakpipe_mcp::ad
             return Err(usage("the admin key and the listen token must differ: agents hold the listen token"));
         }
     }
-    Ok(Some((cloakpipe_mcp::admin::AdminConfig { addr, key }, session_store(a)?)))
+    Ok(Some((cloakpipe_mcp::admin::AdminConfig { addr, key, stop_file: a.stop_file.clone() }, session_store(a)?)))
 }
 
 /// Where the policy counters (and sessions) live: `--state-db`, `$CLOAKPIPE_STATE_DB`, or

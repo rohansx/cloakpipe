@@ -427,7 +427,9 @@ anyway (its id is a verifying receipt's `operationId`, else the derived id):
 it is not a release rule.
 
 A session can also be refused as a whole: `session_invalid`,
-`budget_exceeded` and `loop_detected` ([SESSIONS.md](SESSIONS.md)).
+`budget_exceeded` and `loop_detected` ([SESSIONS.md](SESSIONS.md)). A stopped
+gate refuses every call as `emergency_stop`
+([SESSIONS.md](SESSIONS.md#stopping-a-gate)).
 
 Other refusals: `request_id_in_use` and `operations_unavailable` (the store
 cannot be read or written; fail closed). `request_id_in_use` refuses a

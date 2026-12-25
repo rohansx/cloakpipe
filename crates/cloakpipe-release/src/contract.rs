@@ -31,7 +31,7 @@ use crate::canonical::ReleaseHash;
 use crate::manifest::Format;
 use crate::namespace::{self, Namespace};
 use crate::reference::{is_valid_name, RefKind, Reference};
-use crate::rules::{ApprovalRule, Effect, IdempotencyKey, Quorum};
+use crate::rules::{ApprovalRule, BudgetRule, Effect, IdempotencyKey, Quorum};
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
@@ -105,6 +105,9 @@ pub struct ToolRule {
     /// longest receipt validity accepted. `requires_approval` is set with it.
     #[serde(skip)]
     pub approval: Option<ApprovalRule>,
+    /// v1 manifest only: a running total with an automatic limit and a ceiling.
+    #[serde(skip)]
+    pub budget: Option<BudgetRule>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -324,20 +327,26 @@ impl ToolContract {
 impl ToolRule {
     /// Whether this call needs an approval receipt: the tool requires
     /// approval and its `when` condition (if any) holds for the arguments.
+    ///
+    /// With `budget.auto`, an `approval` block without `when` does not apply
+    /// to every call: the budget is its condition (the gate requires
+    /// approval when the running total passes `auto`).
     pub fn needs_approval(&self, arguments: Option<&Value>) -> bool {
         if !self.requires_approval {
             return false;
         }
         match self.approval.as_ref().and_then(|a| a.when.as_ref()) {
             Some(when) => when.matches(arguments.unwrap_or(&Value::Null)),
-            None => true,
+            None => self.budget.as_ref().and_then(|b| b.auto).is_none(),
         }
     }
 
     /// The quorum this call needs: the manifest's, when its approval rule
-    /// holds for the arguments.
+    /// holds for the arguments, or when a budget's `auto` may be what holds
+    /// the call.
     pub fn quorum(&self, arguments: Option<&Value>) -> Option<&Quorum> {
-        self.approval.as_ref().filter(|_| self.needs_approval(arguments)).and_then(|a| a.quorum.as_ref())
+        let held = |_: &&ApprovalRule| self.needs_approval(arguments) || self.budget.as_ref().is_some_and(|b| b.auto.is_some());
+        self.approval.as_ref().filter(held).and_then(|a| a.quorum.as_ref())
     }
 
     /// Check a call's raw arguments (absent arguments are an empty object).

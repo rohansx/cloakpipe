@@ -8,7 +8,8 @@
 //!
 //! ```sql
 //! operations(operation_id TEXT PRIMARY KEY, tool TEXT, call_digest BLOB,
-//!            state TEXT, result TEXT, updated_at TEXT, result_masked INTEGER)
+//!            state TEXT, result TEXT, updated_at TEXT, result_masked INTEGER,
+//!            budget_key TEXT, amount INTEGER, derived_id TEXT)
 //! ```
 //!
 //! `call_digest` is the call's fingerprint and `result` the result JSON the
@@ -22,6 +23,16 @@
 //! operation ids ([`OperationStore::operation_id_key`]), and
 //! `operation_origin(operation_id, task_id, session)` whose call each
 //! operation was ([`OperationStore::origin`]).
+//!
+//! A call to a tool with a `budget:` also stores `budget_key` (keyed, see
+//! [`cloakpipe_release::action::derive_budget_key`]) and `amount` on its
+//! row, so the row is the call's reservation: [`OperationStore::budget_spent`]
+//! sums the rows that ran or may have run (`done`, `in_flight`, `unknown`).
+//! Such a row also stores `derived_id`, the id the call has without an
+//! approval receipt: a receipt can name the operation otherwise, and whether
+//! a budgeted call needs one changes as the total moves, so a retry is
+//! recognised by its derived id ([`OperationStore::known_as`]) whichever id
+//! it first ran under.
 //!
 //! States: `in_flight` (forwarded, no reply yet), `done` (replied with a
 //! result; replayed on a retry, never re-executed), `failed` (an error
@@ -116,6 +127,10 @@ pub enum Begin {
     /// The operation is `in_flight` or `unknown`: an operator must
     /// reconcile it before the call may run again.
     ReconcileBeforeRetry(OperationState),
+    /// The call was taken for an operation that ran, and it no longer is
+    /// one (it failed or was reconciled meanwhile): nothing was started, and
+    /// the call must be decided again.
+    Released,
 }
 
 /// Whose call an operation was: recorded when it starts, so that what a lost
@@ -300,6 +315,25 @@ impl OperationStore {
         if !has_flag {
             conn.execute_batch("ALTER TABLE operations ADD COLUMN result_masked INTEGER")?;
         }
+        // Likewise the budget columns (NULL: the call had no budget).
+        let has_budget: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('operations') WHERE name = 'budget_key'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_budget {
+            // All three or none: a crash between them would leave a database
+            // this check takes for a current one.
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE operations ADD COLUMN budget_key TEXT;
+                 ALTER TABLE operations ADD COLUMN amount INTEGER;
+                 ALTER TABLE operations ADD COLUMN derived_id TEXT;
+                 COMMIT;",
+            )?;
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS operations_derived ON operations (derived_id) WHERE derived_id IS NOT NULL")?;
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS operations_budget ON operations (budget_key) WHERE budget_key IS NOT NULL")?;
         // A new database's key comes from the OS CSPRNG; a key already
         // stored (including one an earlier version made) is kept.
         let mut key = [0u8; 32];
@@ -382,11 +416,56 @@ impl OperationStore {
     /// Decide what to do with a call, and record a forwarded one as
     /// `in_flight`, in one `BEGIN IMMEDIATE` transaction.
     pub fn begin(&mut self, operation_id: &str, tool: &str, call_digest: &[u8; 32]) -> Result<Begin, OperationsError> {
-        self.begin_for(operation_id, tool, call_digest, &Origin::default())
+        self.begin_for(operation_id, tool, call_digest, &Origin::default(), None, false)
     }
 
-    /// [`Self::begin`] for a call of `origin`'s, kept for [`Self::origin`].
-    pub fn begin_for(&mut self, operation_id: &str, tool: &str, call_digest: &[u8; 32], origin: &Origin) -> Result<Begin, OperationsError> {
+    /// What operations under `budget_key` other than `except` spent or still
+    /// hold: the amounts of those `done`, `in_flight` or `unknown` (a failed
+    /// or not-applied one holds nothing). An overflowing sum is an error.
+    pub fn budget_spent(&self, budget_key: &str, except: &str) -> Result<i64, OperationsError> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(amount), 0) FROM operations
+             WHERE budget_key = ?1 AND operation_id != ?2 AND state IN ('in_flight', 'done', 'unknown')",
+            params![budget_key, except],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The operation a budgeted call already is, if it ran or may have run:
+    /// the row whose id or `derived_id` is `derived_id` and whose state is
+    /// `done`, `in_flight` or `unknown`.
+    pub fn known_as(&self, derived_id: &str) -> Result<Option<OperationRow>, OperationsError> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM operations
+                     WHERE (operation_id = ?1 OR derived_id = ?1) AND state IN ('in_flight', 'done', 'unknown')
+                     ORDER BY operation_id LIMIT 1"
+                ),
+                params![derived_id],
+                row,
+            )
+            .optional()?
+            .map(to_row)
+            .transpose()
+    }
+
+    /// [`Self::begin`] for a call of `origin`'s, kept for [`Self::origin`],
+    /// that draws `budget` (its key, its amount and its derived id): a
+    /// forwarded call's row holds the amount until it settles. `known`: the
+    /// call was let through only as an operation that already ran
+    /// ([`Self::known_as`]), without its budget or approval being checked, so
+    /// it is never forwarded ([`Begin::Released`]).
+    pub fn begin_for(
+        &mut self,
+        operation_id: &str,
+        tool: &str,
+        call_digest: &[u8; 32],
+        origin: &Origin,
+        budget: Option<(&str, i64, &str)>,
+        known: bool,
+    ) -> Result<Begin, OperationsError> {
+        let (budget_key, amount, derived_id) = (budget.map(|b| b.0), budget.map(|b| b.1), budget.map(|b| b.2));
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx
             .query_row(&format!("SELECT {COLUMNS} FROM operations WHERE operation_id = ?1"), params![operation_id], row)
@@ -394,11 +473,15 @@ impl OperationStore {
             .map(to_row)
             .transpose()?;
         let decision = match existing {
+            None if known => Begin::Released,
+            Some(r) if known && r.call_digest == *call_digest && r.tool == tool && matches!(r.state, OperationState::Failed | OperationState::NotApplied) => {
+                Begin::Released
+            }
             None => {
                 tx.execute(
-                    "INSERT INTO operations (operation_id, tool, call_digest, state, result, updated_at, result_masked)
-                     VALUES (?1, ?2, ?3, 'in_flight', NULL, ?4, 0)",
-                    params![operation_id, tool, &call_digest[..], now()],
+                    "INSERT INTO operations (operation_id, tool, call_digest, state, result, updated_at, result_masked, budget_key, amount, derived_id)
+                     VALUES (?1, ?2, ?3, 'in_flight', NULL, ?4, 0, ?5, ?6, ?7)",
+                    params![operation_id, tool, &call_digest[..], now(), budget_key, amount, derived_id],
                 )?;
                 Begin::Forward
             }
@@ -409,8 +492,9 @@ impl OperationStore {
                 s @ (OperationState::InFlight | OperationState::Unknown) => Begin::ReconcileBeforeRetry(s),
                 OperationState::Failed | OperationState::NotApplied => {
                     tx.execute(
-                        "UPDATE operations SET state = 'in_flight', result = NULL, result_masked = 0, updated_at = ?2 WHERE operation_id = ?1",
-                        params![operation_id, now()],
+                        "UPDATE operations SET state = 'in_flight', result = NULL, result_masked = 0, updated_at = ?2,
+                             budget_key = ?3, amount = ?4, derived_id = ?5 WHERE operation_id = ?1",
+                        params![operation_id, now(), budget_key, amount, derived_id],
                     )?;
                     Begin::Forward
                 }

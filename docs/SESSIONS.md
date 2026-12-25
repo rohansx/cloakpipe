@@ -187,6 +187,40 @@ next session is opened. Removed or replaced contexts are overwritten in the
 database and its write-ahead log; backups and file system snapshots are yours
 to handle.
 
+## Stopping a gate
+
+`--stop-file FILE` is the gate's off switch, with or without sessions. While
+the file exists, every `tools/call` is refused as `emergency_stop`, in shadow
+mode too, and each refusal is in the ledger. The gate looks on every call, so
+a stop takes effect at once and outlives a restart. A file the gate cannot
+look at counts as present.
+
+```bash
+touch gate.stop      # stop: nothing reaches a tool
+rm gate.stop         # resume
+```
+
+With the admin API the same file is written for you, with a reason:
+
+```bash
+curl -s -X POST http://127.0.0.1:8901/admin/v1/kill -H @admin.header -d '{"reason": "refunds look wrong"}'
+curl -s http://127.0.0.1:8901/admin/v1/kill -H @admin.header
+curl -s -X DELETE http://127.0.0.1:8901/admin/v1/kill -H @admin.header -d '{"reason": "checked with finance"}'
+```
+
+```json
+{"stopped": true, "stopped_at": "…", "reason": "refunds look wrong"}
+```
+
+`cloakpipe hook` has no stop file: a stopped gate does not stop tools that
+only a hook guards.
+
+A reason is required both ways. Without `--stop-file` the three requests are
+answered `503`. Each stop and resume is appended to `<stop file>.log`, a plain
+local file that is not part of the signed ledger. Stopping refuses new calls:
+a call already forwarded still gets its answer, and one that never does is
+`unknown` until [reconciled](ACTION_BOUNDARY.md#reconciling).
+
 ## What this does not protect against
 
 - The session token is a bearer token: whoever holds it acts as that session.

@@ -76,6 +76,8 @@ everything and records what enforce mode would have decided.
 |---|---|
 | Serve agents over HTTP, or front an HTTP MCP server | [docs/HTTP.md](HTTP.md) |
 | Serve several tasks from one gate, with budgets and a loop breaker | [docs/SESSIONS.md](SESSIONS.md) |
+| Stop a running gate | [docs/SESSIONS.md](SESSIONS.md#stopping-a-gate) |
+| Cap what an agent may spend on one order or customer | [docs/MANIFEST.md](MANIFEST.md#budget) |
 | Put several servers behind one gate and pin their tools | [docs/ACTION_BOUNDARY.md](ACTION_BOUNDARY.md#several-servers-and-tool-pinning) |
 | Approve from Slack or a dashboard through a broker | [docs/APPROVALS.md](APPROVALS.md) |
 | Get refusals as webhooks, Slack messages or OpenTelemetry spans | [docs/EVENTS.md](EVENTS.md) |

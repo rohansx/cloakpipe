@@ -55,7 +55,8 @@
 //! [`cloakpipe_policy`]). [`ToolGate::with_policy`] parses it (an invalid
 //! policy refuses to start) and gives it the persistent call counters; until
 //! then the gate is not [`ToolGate::ready`] and refuses every call as
-//! `fail_closed`. The decision order is contract -> Cedar -> approval: a
+//! `fail_closed`. The decision order is contract -> Cedar -> budget ->
+//! approval: a
 //! call that passes its contract is evaluated with Cedar (no satisfied
 //! permit, or a satisfied forbid: `policy_denied`, with the satisfied
 //! forbids' ids; any evaluation error: `fail_closed`), and needs an approval
@@ -64,6 +65,16 @@
 //! `approvers`). Without `policy:`, Cedar is skipped. The interceptor
 //! counts each call it forwards ([`ToolGate::record_forwarded`]) for the
 //! policy's `context.counters`.
+//!
+//! A v1 manifest tool may carry a `budget:`
+//! ([`cloakpipe_release::v1::BudgetRule`]): a running total of one integer
+//! argument per key (an order), kept on the tool's operations. The total is
+//! what earlier operations under the key spent or still hold plus this
+//! call's amount: above `max` the call is `budget_exceeded`, above `auto`
+//! it needs approval. An approval never lifts the ceiling.
+//!
+//! With a stop file ([`ToolGate::with_stop_file`]), every call is refused
+//! as `emergency_stop` while the file exists, in shadow mode too.
 //!
 //! With an approval broker ([`Self::with_broker`], [`crate::broker`]), a
 //! call refused as `approval_required` is also filed with the broker
@@ -79,7 +90,7 @@ use cloakpipe_policy::{CallInput, Counters, PolicyDecision, PolicyEngine, Policy
 use cloakpipe_receipt::approval::{verify_approval, ApprovalCheck, ApprovalError};
 use cloakpipe_receipt::dsse::{Envelope, TrustedKey};
 use cloakpipe_receipt::dsse::parse_rfc3339;
-use cloakpipe_release::action::{derive_idempotent_operation_id, derive_operation_id, fingerprint, ToolCallFingerprint};
+use cloakpipe_release::action::{derive_budget_key, derive_idempotent_operation_id, derive_operation_id, fingerprint, ToolCallFingerprint};
 use cloakpipe_release::contract::{self, ToolContract, ToolRule, ViolationCode};
 use cloakpipe_release::v1::{is_keyid, Limits, Manifest, Quorum};
 use cloakpipe_release::{AgentRelease, Reference, ReleaseHash};
@@ -176,10 +187,14 @@ pub enum Denial {
     /// there is no task to decide it against.
     SessionInvalid,
     /// The session has made as many calls as it may (`loop.max_steps`, a
-    /// tool's `max_calls`, its own `max_steps` or its parent's).
+    /// tool's `max_calls`, its own `max_steps` or its parent's), or the call
+    /// would take its tool's `budget` total past `max`.
     BudgetExceeded,
     /// The session made the same call more than `loop.max_repeats` times.
     LoopDetected,
+    /// The gate's stop file exists: an operator stopped it. Refused in
+    /// shadow mode too.
+    Stopped,
 }
 
 /// What charging a session for a call came to.
@@ -222,6 +237,7 @@ impl Denial {
             Denial::SessionInvalid => "session_invalid".into(),
             Denial::BudgetExceeded => "budget_exceeded".into(),
             Denial::LoopDetected => "loop_detected".into(),
+            Denial::Stopped => "emergency_stop".into(),
         }
     }
 
@@ -238,6 +254,12 @@ impl Denial {
     /// mode too.
     pub fn is_upstream(&self) -> bool {
         matches!(self, Denial::ToolDrift { .. } | Denial::ToolUnavailable)
+    }
+
+    /// Whether the refusal holds in shadow mode too: an upstream one, or an
+    /// operator's stop.
+    pub fn holds_in_shadow(&self) -> bool {
+        self.is_upstream() || *self == Denial::Stopped
     }
 
     /// The operation an operations-store denial is about.
@@ -305,6 +327,24 @@ pub struct OperationKey {
     pub operation_id: String,
     /// The call's fingerprint: the store's `call_digest` (never ledger content).
     pub fingerprint: ToolCallFingerprint,
+    /// What the call draws from its tool's budget, if it has one.
+    pub budget: Option<BudgetUse>,
+    /// The call was recognised as a budgeted operation that already ran, and
+    /// nothing else about it was checked: it may be answered from the store,
+    /// never forwarded.
+    pub known: bool,
+}
+
+/// A call's draw on its tool's `budget:`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetUse {
+    /// The keyed budget key (operator state, like the fingerprint).
+    pub key: String,
+    /// The call's amount, in whole (minor) units.
+    pub amount: i64,
+    /// The operation id the call has without an approval receipt: what a
+    /// retry is recognised by, whichever id it runs under.
+    pub derived_id: String,
 }
 
 /// What the gate establishes about an allowed call.
@@ -469,6 +509,8 @@ pub struct ToolGate {
     recovered: Vec<String>,
     /// The operations store's key for derived operation ids.
     operation_id_key: Option<[u8; 32]>,
+    /// While this file exists, every call is refused (`emergency_stop`).
+    stop_file: Option<PathBuf>,
 }
 
 impl ToolGate {
@@ -513,6 +555,7 @@ impl ToolGate {
             operations: None,
             recovered: Vec::new(),
             operation_id_key: None,
+            stop_file: None,
         }
     }
 
@@ -543,6 +586,7 @@ impl ToolGate {
             operations: None,
             recovered: Vec::new(),
             operation_id_key: None,
+            stop_file: None,
         }
     }
 
@@ -661,6 +705,20 @@ impl ToolGate {
         store.resolve(token, &self.release_name, now).map_err(store_failed)?.ok_or(Denial::SessionInvalid)
     }
 
+    /// Refuse every call (`emergency_stop`) while `path` exists
+    /// ([`crate::stop`]). It is looked at on each call, so creating or
+    /// removing the file takes effect at once and outlives a restart.
+    pub fn with_stop_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.stop_file = Some(path.into());
+        self
+    }
+
+    /// Whether the stop file exists. A file that cannot be looked at counts
+    /// as present: the gate fails closed.
+    pub fn stopped(&self) -> bool {
+        self.stop_file.as_ref().is_some_and(|p| p.try_exists().unwrap_or(true))
+    }
+
     /// Load the manifest's Cedar policy, with `counters` for its
     /// `context.counters` (and where forwarded calls are counted). An
     /// invalid policy is an error: the gate must not start. Without a
@@ -752,8 +810,11 @@ impl ToolGate {
     /// Under a quorum, the key ids among the routes are exactly the keys that
     /// may sign ([`Quorum::keys`]), and a broker holds approvers to them. A
     /// Cedar route that is a key id cannot add to those, so it is left out.
-    fn approval_needed(&self, rule: &ToolRule, arguments: Option<&Value>, verdict: &PolicyVerdict) -> Option<Vec<String>> {
-        let manifest = rule.needs_approval(arguments);
+    ///
+    /// `budget_hold`: the call takes its budget's total past `auto`, which
+    /// requires approval as the manifest's rule does.
+    fn approval_needed(&self, rule: &ToolRule, arguments: Option<&Value>, verdict: &PolicyVerdict, budget_hold: bool) -> Option<Vec<String>> {
+        let manifest = rule.needs_approval(arguments) || budget_hold;
         let mut routes: Vec<String> =
             if manifest { rule.approval.as_ref().map(|a| a.approvers.clone()).unwrap_or_default() } else { Vec::new() };
         match verdict {
@@ -981,7 +1042,8 @@ impl ToolGate {
         let rule = self.rules.get(tool).filter(|_| self.tools.contains(tool))?;
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let verdict = self.evaluate_policy(session, tool, arguments, &now).ok()?;
-        let approvers = self.approval_needed(rule, arguments, &verdict)?;
+        let hold = budget_hold(rule, self.budget_stand(session, rule, tool, arguments).ok().flatten().as_ref());
+        let approvers = self.approval_needed(rule, arguments, &verdict, hold)?;
         let release: ReleaseHash = self.release.parse().ok()?;
         let fp = fingerprint(&release, tool, arguments.unwrap_or(&Value::Null));
         Some(ApprovalRequest { approvers, fingerprint: fp.to_string(), required: rule.quorum(arguments).map(|q| q.count) })
@@ -1007,6 +1069,9 @@ impl ToolGate {
     /// [`Self::authorize`] for a call of `session`'s: decided against its
     /// task context, and on its own approvals only.
     pub fn authorize_in(&self, session: &Session, tool: &str, arguments: Option<&Value>, now: &str) -> Result<Authorization, Denial> {
+        if self.stopped() {
+            return Err(Denial::Stopped);
+        }
         if let Some(denial) = &session.exhausted {
             return Err(denial.clone());
         }
@@ -1021,12 +1086,24 @@ impl ToolGate {
             return Err(Denial::ContractMissing);
         }
         let Some(rule) = self.rules.get(tool) else { return Ok(Authorization::default()) };
-        // Contract, then Cedar, then approval: the first refusal wins.
+        // Contract, then Cedar, then budget, then approval: the first refusal wins.
         rule.check(arguments, session.task.as_ref())?;
         let verdict = self.evaluate_policy(session, tool, arguments, now)?;
-        let needs_approval = self.approval_needed(rule, arguments, &verdict).is_some();
         let raw = arguments;
         let arguments = arguments.unwrap_or(&Value::Null);
+        // A budgeted call that already ran (or may have) is that operation
+        // again, whatever the total says now: it is answered from the store
+        // or refused there, and never forwarded a second time.
+        if let Some(known) = self.known_operation(session, rule, tool, raw)? {
+            return Ok(Authorization { approval: None, operation: Some(known) });
+        }
+        let budget = self.budget_stand(session, rule, tool, raw)?;
+        let over = |total: i64| rule.budget.as_ref().is_some_and(|b| total > b.max);
+        // Over the ceiling is refused whatever a receipt says.
+        if budget.as_ref().is_some_and(|(_, total)| over(*total)) {
+            return Err(Denial::BudgetExceeded);
+        }
+        let needs_approval = self.approval_needed(rule, raw, &verdict, budget_hold(rule, budget.as_ref())).is_some();
         let approval = match needs_approval.then(|| self.approve(session, rule, tool, arguments, now)).transpose() {
             // Nobody should be asked to approve a call with no budget left.
             // Refused either way: `charge` is what holds the limit.
@@ -1037,8 +1114,73 @@ impl ToolGate {
             }
             approval => approval?,
         };
-        let operation = if rule.side_effect { Some(self.operation_key(session, rule, tool, raw, approval.as_ref())?) } else { None };
+        // The receipt names the operation: the ceiling holds for it too.
+        if let (Some((draw, _)), Some(a)) = (&budget, &approval) {
+            if over(self.budget_total(draw, &a.operation_id)?) {
+                return Err(Denial::BudgetExceeded);
+            }
+        }
+        let draw = budget.map(|(draw, _)| draw);
+        let operation = if rule.side_effect { Some(self.operation_key(session, rule, tool, raw, approval.as_ref(), draw)?) } else { None };
         Ok(Authorization { approval, operation })
+    }
+
+    /// The operation a budgeted call already is: the one that ran, is in
+    /// flight or has an unknown outcome under the id the call has without a
+    /// receipt ([`OperationStore::known_as`]). Whether such a call needs
+    /// approval moves with the total, and a receipt names the operation
+    /// itself, so without this a retry could run under a second id. `None`:
+    /// no budget, or the call has not run. Another call under that id is
+    /// `operation_conflict`.
+    fn known_operation(&self, session: &Session, rule: &ToolRule, tool: &str, raw: Option<&Value>) -> Result<Option<OperationKey>, Denial> {
+        if rule.budget.is_none() {
+            return Ok(None);
+        }
+        let derived = self.operation_key(session, rule, tool, raw, None, None)?;
+        let store = self.operations.as_ref().ok_or(Denial::OperationsUnavailable)?;
+        let known = store.lock().map_err(|_| Denial::OperationsUnavailable)?.known_as(&derived.operation_id).map_err(|e| {
+            tracing::error!(error = %e, "operations store: the operation could not be looked up");
+            Denial::OperationsUnavailable
+        })?;
+        match known {
+            None => Ok(None),
+            Some(row) if row.call_digest != derived.fingerprint.0 || row.tool != tool => {
+                Err(Denial::OperationConflict { operation_id: row.operation_id })
+            }
+            // Its row already holds its amount.
+            Some(row) => Ok(Some(OperationKey { operation_id: row.operation_id, fingerprint: derived.fingerprint, budget: None, known: true })),
+        }
+    }
+
+    /// What a call draws from its tool's budget, and the key's running
+    /// total with it: what every *other* operation under the key spent or
+    /// still holds, plus this amount. `None`: the tool has no budget.
+    // ponytail: a call waiting for approval holds nothing until it is
+    // forwarded; the total is checked again then, so `max` always holds.
+    // Reserve on hold if approvals racing each other past `auto` matter.
+    fn budget_stand(&self, session: &Session, rule: &ToolRule, tool: &str, raw: Option<&Value>) -> Result<Option<(BudgetUse, i64)>, Denial> {
+        let Some(budget) = &rule.budget else { return Ok(None) };
+        let path = Some(format!("/{}", budget.sum.replace('~', "~0").replace('/', "~1")));
+        let Some(value) = raw.and_then(|a| a.get(&budget.sum)) else { return Err(Denial::ArgumentMissing { path }) };
+        // Whole, positive units: a negative amount would hand budget back.
+        let Some(amount) = value.as_i64().filter(|n| *n > 0) else { return Err(Denial::ArgumentInvalid { path }) };
+        let rendered = budget.per.render(raw, session.task.as_ref())?;
+        let key = self.operation_id_key.as_ref().ok_or(Denial::OperationsUnavailable)?;
+        let derived_id = self.operation_key(session, rule, tool, raw, None, None)?.operation_id;
+        let draw = BudgetUse { key: derive_budget_key(key, &self.release_name, tool, &rendered), amount, derived_id };
+        let total = self.budget_total(&draw, &draw.derived_id)?;
+        Ok(Some((draw, total)))
+    }
+
+    /// The running total of `draw`'s key with it, leaving out operation `except`.
+    fn budget_total(&self, draw: &BudgetUse, except: &str) -> Result<i64, Denial> {
+        let store = self.operations.as_ref().ok_or(Denial::OperationsUnavailable)?;
+        let spent = store.lock().map_err(|_| Denial::OperationsUnavailable)?.budget_spent(&draw.key, except).map_err(|e| {
+            tracing::error!(error = %e, "operations store: the budget total could not be read");
+            Denial::OperationsUnavailable
+        })?;
+        // A total too large to hold is over any ceiling.
+        spent.checked_add(draw.amount).ok_or(Denial::BudgetExceeded)
     }
 
     /// Legacy (`certification` feature): does the certification certify the
@@ -1091,9 +1233,14 @@ impl ToolGate {
         let arguments = arguments.unwrap_or(&Value::Null);
         // Cedar's @approval counts too; a call it cannot decide has no receipt.
         let verdict = self.evaluate_policy(session, tool, raw, now).unwrap_or(PolicyVerdict::Allow);
-        let needs_approval = self.approval_needed(rule, raw, &verdict).is_some();
+        if let Some(known) = self.known_operation(session, rule, tool, raw)? {
+            return Ok(Some(known));
+        }
+        // A budget the call does not fit (a bad amount) is not tracked.
+        let budget = self.budget_stand(session, rule, tool, raw).ok().flatten();
+        let needs_approval = self.approval_needed(rule, raw, &verdict, budget_hold(rule, budget.as_ref())).is_some();
         let approval = if needs_approval { self.approve(session, rule, tool, arguments, now).ok() } else { None };
-        self.operation_key(session, rule, tool, raw, approval.as_ref()).map(Some)
+        self.operation_key(session, rule, tool, raw, approval.as_ref(), budget.map(|(draw, _)| draw)).map(Some)
     }
 
     /// The operation of a side-effecting call: the receipt's `operationId`,
@@ -1106,9 +1253,10 @@ impl ToolGate {
         tool: &str,
         raw: Option<&Value>,
         approval: Option<&ApprovedCall>,
+        budget: Option<BudgetUse>,
     ) -> Result<OperationKey, Denial> {
         if let Some(a) = approval {
-            return Ok(OperationKey { operation_id: a.operation_id.clone(), fingerprint: a.fingerprint });
+            return Ok(OperationKey { operation_id: a.operation_id.clone(), fingerprint: a.fingerprint, budget, known: false });
         }
         let release: ReleaseHash = self.release.parse().map_err(|_| Denial::OperationsUnavailable)?;
         let fp = same_call(&release, tool, raw);
@@ -1116,12 +1264,12 @@ impl ToolGate {
             let rendered = template.render(raw, session.task.as_ref())?;
             let key = self.operation_id_key.as_ref().ok_or(Denial::OperationsUnavailable)?;
             let operation_id = derive_idempotent_operation_id(key, &self.release_name, tool, &rendered);
-            return Ok(OperationKey { operation_id, fingerprint: fp });
+            return Ok(OperationKey { operation_id, fingerprint: fp, budget, known: false });
         }
         let task_id = session.task_id().ok_or(Denial::TaskContextMissing { path: None })?;
         // Without an operations store there is no key (and `ready` refuses).
         let key = self.operation_id_key.as_ref().ok_or(Denial::OperationsUnavailable)?;
-        Ok(OperationKey { operation_id: derive_operation_id(key, task_id, &fp), fingerprint: fp })
+        Ok(OperationKey { operation_id: derive_operation_id(key, task_id, &fp), fingerprint: fp, budget, known: false })
     }
 
     /// The implicit session's `taskId`.
@@ -1270,6 +1418,15 @@ fn same_call(release: &ReleaseHash, tool: &str, arguments: Option<&Value>) -> To
 fn store_failed(e: SessionError) -> Denial {
     tracing::error!(error = %e, "session store failed");
     Denial::FailClosed
+}
+
+/// Whether a budgeted call's running total (from `budget_stand`) passes its
+/// tool's `auto` limit, so it needs approval.
+fn budget_hold(rule: &ToolRule, stand: Option<&(BudgetUse, i64)>) -> bool {
+    match (rule.budget.as_ref().and_then(|b| b.auto), stand) {
+        (Some(auto), Some((_, total))) => *total > auto,
+        _ => false,
+    }
 }
 
 /// Seconds since the epoch of an RFC 3339 time; unreadable: `fail_closed`.
